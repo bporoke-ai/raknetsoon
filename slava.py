@@ -4,11 +4,12 @@ Only the worker loop calls the driver. Network callbacks enqueue events, and
 the vehicle scheduler advances its own position independently of UI timers.
 """
 from dataclasses import dataclass
+import math
 import re
 import struct
 import time
 
-from tutorial import INTERACT_STAGES, PICKUP_XY, SHOP_STAGES, TutorialMovement, normalize
+from tutorial import INTERACT_STAGES, PICKUP_XY, SHOP_STAGES, TutorialMovement, finite_point, normalize
 
 GOALS = (
     "Подойти к дяде Славе", "Перекусить в уличном киоске",
@@ -44,7 +45,11 @@ REPAIR_SHOP_STATUS = bytes.fromhex(
 )
 
 
-NAMES = tuple(normalize(goal) for goal in GOALS)
+def goal_name(text):
+    return normalize(text).replace("'24/7'", "24/7").replace("стайлинг центр", "стайлинг-центр")
+
+
+NAMES = tuple(goal_name(goal) for goal in GOALS)
 # These windows have a lifetime independent of the current objective.
 OVERLAYS = {"hint", "quest_reward", "cinematic", "cleanup", "level", "experience", "reward_ack"}
 SHOP_HINT = {8: 22, 18: 24}
@@ -52,13 +57,24 @@ SHOP_HINT = {8: 22, 18: 24}
 
 def stage_for(goal, previous):
     """Match the longest goal first, then disambiguate by quest progress."""
-    text = normalize(goal)
+    text = goal_name(goal)
     matches = [(len(name), i) for i, name in enumerate(NAMES, 1) if name in text]
     if not matches:
         return 0
     size = max(matches)[0]
     stages = [i for length, i in matches if length == size]
     return next((i for i in stages if i >= previous), stages[-1])
+
+
+def is_reward_notice(message):
+    """Distinguish a credit from a balance, a price, or a failed claim."""
+    if not re.search(r"(?<!\d)20000(?!\d)", message.replace(" ", "")):
+        return False
+    if re.search(r"\b(?:не|нельзя|отказ|ошибка)\b", message):
+        return False
+    return bool(re.search(
+        r"\b(?:получил[аи]?|получен[оаы]?|зачислен[оаы]?|начислен[оаы]?|выдан[оаы]?|пополнен[оаы]?)\b"
+        r"|\+\s*20\s?000\b", message))
 
 
 def shop_choice(stage, title, info, style):
@@ -100,7 +116,10 @@ class SlavaTutorial:
         self.move.vehicle = self.move.movement = None
         self.move.reset_stage()
         self.goal = ""
-        self.stage = self.progress = 0
+        self.stage = self.progress = self.previous_stage = 0
+        self.hidden_stage = 0
+        self.resume_hint = 0
+        self.waiting = ""
         self.paused = self.manual = self.complete = False
         self.call_done = self.trip_accepted = False
         self.pending = {}
@@ -112,6 +131,28 @@ class SlavaTutorial:
         self.final_notice = False
         self.reward_time = None
         self.last_action = ""
+
+    def _resolve_stage(self, api, goal):
+        stage = stage_for(goal, self.progress or self.resume_hint)
+        if self.progress or self.resume_hint or stage not in (3, 11):
+            return stage
+        # A returning player can have identical quest captions in three towns.
+        # Use the actual position only for an ambiguous first server task.
+        position = api.getbotposition()
+        if not finite_point(position):
+            return stage
+        if stage == 3:
+            if api.getbotsyncstate() == "vehicle":
+                return 29
+            start = self.routes.start_position(29)
+            if start and math.dist(position, start) <= 35:
+                return 29
+        if stage == 11:
+            for boarding, section in ((11, 12), (20, 20), (28, 28)):
+                start = self.routes.start_position(section)
+                if start and math.dist(position, start) <= 75:
+                    return boarding
+        return stage
 
     @property
     def state(self):
@@ -192,26 +233,30 @@ class SlavaTutorial:
             self._plan("gift", 0, struct.pack("<IB", 14, 2), 0.9, "Открытие подарка")
 
     def quest(self, api, text):
-        goal = normalize(text)
+        goal = goal_name(text)
         if goal == self.goal:
             return
-        stage = stage_for(goal, self.progress) if not self.complete else 0
+        stage = self._resolve_stage(api, goal) if not self.complete else 0
         self.goal = goal
         if stage and self.stage == stage:
             return
+        self.hidden_stage = self.stage if not goal else 0
         self.stage = stage
         self.move.stop(api)
         if not goal:
-            # Suspend stage-specific actions while the quest HUD is hidden.
-            # Keep their identity so a redisplay cannot repeat a purchase.
+            # Pause walking and purchases, but keep the context for an NPC
+            # conversation or a prize screen which obscures the quest HUD.
             return
         if stage and stage == self.progress:
             self._initial_actions()
             return
         self.move.reset_stage()
+        keep = OVERLAYS.copy()
+        if self.progress == 12 and stage == 13:
+            keep.add("style_exit")
         if stage:
-            self.sent.clear()
-        self.pending = {k: v for k, v in self.pending.items() if k in OVERLAYS}
+            self.sent.intersection_update(keep)
+        self.pending = {k: v for k, v in self.pending.items() if k in keep}
         self.manual = self.block_movement = False
         self.shop_check_due = None
         self.shop_hint_seen = False
@@ -220,7 +265,7 @@ class SlavaTutorial:
                 self.log("Неизвестное задание, жду ручного действия")
             return
         self.last_action = ""
-        self.progress = stage
+        self.previous_stage, self.progress = self.progress, stage
         self.log(f"Этап {stage}/{len(GOALS)} — {GOALS[stage - 1]}")
         self.shop_count = 0
         self.shop_due = self.clock() + 1.2
@@ -279,10 +324,10 @@ class SlavaTutorial:
                 self.final_notice = True
                 self._experience()
                 return
-            if not self.complete and re.search(r"(?<!\d)20000(?!\d)", message.replace(" ", "")):
+            if not self.complete and is_reward_notice(message):
                 self.complete = True
                 self.reward_time = self.clock()
-                self.pending.pop("gift", None)
+                self.pending = {k: v for k, v in self.pending.items() if k in OVERLAYS or k == "case_close"}
                 self.log("Сервер прислал уведомление о финальной награде")
         if stage >= 7 and button in (0, 1, 2) and not data.get("k"):
             if stage in SHOP_STAGES or (stage == 19 and message == "цель изменена"):
@@ -299,7 +344,7 @@ class SlavaTutorial:
     def _npc(self, data):
         queued = {k: v for k, v in self.pending.items() if v.gui == 63}
         self._close(63)
-        stage = self.stage
+        stage = self.stage or self.hidden_stage
         buttons = data.get("b")
         if stage not in (1, 3, 23, 26, 29) or not isinstance(buttons, list) or not buttons:
             return
@@ -345,7 +390,8 @@ class SlavaTutorial:
         if not isinstance(data, dict):
             return
         if gui == 39:
-            if data.get("o") == 1 and normalize(data.get("mq")):
+            if (isinstance(data.get("mq"), str) and normalize(data["mq"])
+                    and (data.get("o") == 1 or data.get("c") != 1)):
                 self.quest(api, data["mq"])
             elif data.get("c") == 1:
                 self.quest(api, "")
@@ -359,10 +405,11 @@ class SlavaTutorial:
             self.trip_accepted = True
             self.log("Сервер подтвердил пропуск поездки, жду автомобиль")
             return
-        if data.get("o") != 1 and not (gui == 63 and data.get("t") == 1 or gui == 73 and stage == 30):
+        panel_stage = stage or self.hidden_stage
+        if data.get("o") != 1 and not (gui == 63 and data.get("t") == 1 or gui == 73 and panel_stage == 30):
             if data.get("c") == 1:
                 self._close(gui)
-                if gui == 28 and stage == 12:
+                if gui == 28 and (panel_stage == 12 or (panel_stage == 13 and self.previous_stage == 12)):
                     self._plan("style_exit", 28, {"t": 0}, 0.1, "Выход из стайлинг-центра")
             return
         if gui == 76:
@@ -386,10 +433,12 @@ class SlavaTutorial:
             self.sent.discard("hint")
             self._plan("hint", 87, {"c": 1}, {22: 1.8, 24: 0.15, 3: 1.3}.get(hint_id, 0.8),
                        "Закрытие подсказки")
-        elif not stage:
-            return
         elif gui == 63:
             self._npc(data)
+        elif gui in (73, 127, 128) and panel_stage == 30 and not self.complete:
+            self._reward(gui, data)
+        elif not stage:
+            return
         elif gui == 3 and stage == 2 and data.get("m") in (100000, "100000"):
             self.block_movement = True
             self.move.stop(api)
@@ -423,8 +472,6 @@ class SlavaTutorial:
             elif data.get("g") == 2:
                 self.pending.pop("dig", None)
                 self._plan("dig_confirm", 31, {"s": 1}, 0.8, "Подтверждение добычи")
-        elif stage == 30:
-            self._reward(gui, data)
 
     @staticmethod
     def _interaction(api, payload):
@@ -496,6 +543,7 @@ class SlavaTutorial:
 
     def tick(self, api, *, checkpoint=None, icons=None, labels=(), frozen=False, npc_open=False,
              dialog_open=False, active=True):
+        self.waiting = ""
         enabled = active and api.session.connected and not self.paused and not self.manual
         moving = enabled and bool(self.stage) and not self.complete
         route_stage = self.stage if self.goal else self.progress
@@ -505,13 +553,19 @@ class SlavaTutorial:
             self.move.stop(api)
         if not enabled:
             return
+        if frozen:
+            self.waiting = "Сервер временно заблокировал движение"
+        elif npc_open:
+            self.waiting = "Открыт диалог с персонажем"
+        elif dialog_open:
+            self.waiting = "Открыт игровой диалог"
         now = self.clock()
         shopping = self.stage in SHOP_STAGES
         can_buy = not shopping or self._shop(api, now, frozen, dialog_open)
         for key, job in sorted(self.pending.items(), key=lambda item: item[1].due):
             if job.due > now:
                 break
-            if not self.stage and key not in OVERLAYS:
+            if not self.stage and key not in OVERLAYS and key != "style_exit" and job.gui not in (63, 73, 127, 128):
                 continue
             if key == "dialog" and not can_buy:
                 continue
@@ -522,3 +576,5 @@ class SlavaTutorial:
             return
         if moving and not self.block_movement and not npc_open and not dialog_open:
             self.move.tick(api, self.stage, now, checkpoint, icons or {}, labels, frozen)
+            if not self.waiting:
+                self.waiting = self.move.reason

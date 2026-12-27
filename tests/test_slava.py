@@ -70,6 +70,42 @@ class TutorialTests(unittest.TestCase):
         self.tick(10)
         self.assertEqual(len(self.replies), 1)
 
+    def test_returning_player_can_identify_a_repeated_goal_by_position(self):
+        for stage, section in ((11, 12), (20, 20), (28, 28), (29, 29)):
+            with self.subTest(stage=stage):
+                self.driver.reset()
+                self.api.getbotposition.return_value = self.routes.start_position(section)
+                self.goal(stage)
+
+    def test_task_updates_without_open_flag_and_style_close_across_transition(self):
+        self.send(39, mq="Отправиться в магазин 24/7")
+        self.assertEqual(self.driver.stage, 7)
+        self.send(39, mq="Отправиться в стайлинг центр")
+        self.assertEqual(self.driver.stage, 12)
+        self.send(28, c=1)
+        self.goal(13)
+        self.tick()
+        self.send(28, c=1)
+        self.tick()
+        self.assertEqual(self.replies, [(28, {"t": 0})])
+
+    def test_hidden_panel_keeps_the_prize_but_a_price_does_not_complete_the_story(self):
+        self.goal(30)
+        self.tick()
+        self.send(39, c=1)
+        self.send(127, o=1, cdata=[{"id": i} for i in (1, 2, 3, 4)])
+        self.tick()
+        self.tick()
+        self.send(73, bcc=0, cc=1)
+        self.tick(5)
+        self.assertEqual([gui for gui, _ in self.replies], [127, 127, 73])
+        for message in ("Баланс 20 000 ₽", "Цена 20000", "Вы не получили 20 000 ₽",
+                        "Вы получили 120 000 ₽", "Получите 20000 за задание"):
+            self.send(13, o=1, i=message)
+            self.assertFalse(self.driver.complete, message)
+        self.send(13, o=1, i="Начислено 20\u00a0000 ₽")
+        self.assertEqual(self.driver.state, "completed")
+
     def test_invalid_or_unrelated_npc_is_ignored(self):
         self.goal(1)
         for buttons in ([], [{"bk": "foo"}], None, [None], [{"bk": 0}, {"bk": 1}]):

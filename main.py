@@ -442,7 +442,8 @@ async def show_settings(update, context, toggle=False, tutorial_toggle=False):
     if enabled and not proxy_configured():
         message += "\nАдрес прокси отсутствует или имеет неверный формат."
     message += "\nАдрес: " + ("сохранён" if proxy_configured() else "не задан")
-    message += "\nДядя Слава (только Авто): " + ("включён" if tutorial else "выключен — пропуск обучения")
+    message += "\nСюжет «Дядя Слава» в режиме «Авто» " + ("включён" if tutorial else "выключен, бот пропускает обучение")
+    message += "\nКнопка «📚 Дядя Слава» в главном меню запускает сюжет независимо от этой настройки."
     if tutorial:
         message += ("\nДля каждого аккаунта бот выбирает случайный сервер из списка Black Russia."
                     " Если API недоступен, бот использует резервную копию. Ваш список в servers.txt имеет приоритет."
@@ -462,6 +463,7 @@ async def show_settings(update, context, toggle=False, tutorial_toggle=False):
 
 def menu():
     return keyboard([
+        [("📚 Дядя Слава", "story")],
         [("👤 Существующий аккаунт", "mode:existing")],
         [("🤖 Авто", "mode:auto")],
         [("📊 Статус", "status"), ("⏹ Остановить всех", "stop")],
@@ -473,21 +475,44 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update) or update.effective_chat is None or update.effective_chat.type != "private":
         return
     context.user_data.clear()
-    await show_screen(update, "🤖 Bbot\n\n👤 Существующий аккаунт — вход\n🤖 Авто — новые аккаунты"
-                      "\n⚙️ Настройки — включить «Дядю Славу» для режима «Авто»"
+    await show_screen(update, "🤖 Bbot\n\n📚 Дядя Слава — начать или продолжить сюжет"
+                      "\n👤 Существующий аккаунт — обычный вход\n🤖 Авто — новые аккаунты"
                       "\n📊 Статус — ник, сервер, управление и обучение", reply_markup=menu())
 
 
-async def begin_mode(update, context, mode):
+async def show_story(update, context):
+    context.user_data.clear()
+    await show_screen(
+        update,
+        "📚 Дядя Слава\n\nБот выполняет задания от первой встречи со Славой до получения подарка."
+        " Покупки по заданию и заправку он оплачивает за игровую валюту персонажа."
+        "\n\n«Новый персонаж» — бот выберет случайный сервер и создаст ник. Пароль из шести одинаковых цифр"
+        " легко угадать. Используйте такой профиль только для тестов."
+        "\n\n«Продолжить на аккаунте» — укажите сервер и данные персонажа."
+        " Бот продолжит с задания, которое пришлёт сервер."
+        "\n\nВ разделе «Статус» выберите бота, чтобы посмотреть этап, поставить прохождение на паузу"
+        " или повторить действие вручную.",
+        reply_markup=keyboard([
+            [("Новый персонаж", "story:auto")],
+            [("Продолжить на аккаунте", "story:existing")],
+            [("📊 Статус", "status"), ("↩ Назад", "menu")],
+        ]),
+    )
+
+
+async def begin_mode(update, context, mode, *, story=False):
     if running(context):
         await show_screen(update, "Сначала остановите запущенные RakBot.", reply_markup=menu())
         return
     context.user_data.clear()
+    back = "story" if story else "menu"
     if mode == "existing":
-        context.user_data.update(step="ip", mode=mode, count=1)
-        await show_screen(update, "Введите IP-адрес игрового сервера:", reply_markup=keyboard([[("↩ Отмена", "menu")]]))
+        context.user_data.update(step="ip", mode=mode, count=1, tutorial=story)
+        prompt = ("📚 Дядя Слава\nВведите IP-адрес сервера вашего персонажа. Бот войдёт без регистрации."
+                  if story else "Введите IP-адрес игрового сервера:")
+        await show_screen(update, prompt, reply_markup=keyboard([[("↩ Отмена", back)]]))
         return
-    tutorial = load_settings().get("tutorial") is True
+    tutorial = story or load_settings().get("tutorial") is True
     servers = []
     note = ""
     if tutorial:
@@ -504,7 +529,7 @@ async def begin_mode(update, context, mode):
     limit = max_bots()
     await show_screen(update,
         note + f"Введите количество аккаунтов числом от 1 до {limit} обычным сообщением:",
-        reply_markup=keyboard([[("↩ Назад", "menu")]]),
+        reply_markup=keyboard([[("↩ Назад", back)]]),
     )
 
 
@@ -594,7 +619,7 @@ async def launch_accounts(update, context, password=None):
         await show_screen(update, "Прокси включён, но адрес не задан корректно. Проверьте настройки.", reply_markup=menu())
         return
     count, mode = data["count"], data["mode"]
-    tutorial = mode == "auto" and data["tutorial"]
+    tutorial = data["tutorial"]
     if mode == "auto":
         servers = data["servers"] or [(data["ip"], data["port"])]
         accounts = auto_accounts(count, servers, tutorial)
@@ -607,7 +632,9 @@ async def launch_accounts(update, context, password=None):
     data.clear()
     shared = context.bot_data
     shared.update(batch_total=count, batch_attempted=0, stop_launch=False)
-    await show_screen(update, "🚀 Запуск начат. Следите за отдельным сообщением очереди или откройте статус.", reply_markup=menu())
+    message = ("📚 Дядя Слава — начинаю подключение. Откройте «Статус» и выберите бота для просмотра этапов и паузы."
+               if tutorial else "🚀 Запуск начат. Следите за отдельным сообщением очереди или откройте статус.")
+    await show_screen(update, message, reply_markup=menu())
     progress = await update.effective_chat.send_message(
         "📡 Статус подключений\n\nПодготовка запуска\n\n" + batch_summary(shared)
     )
@@ -847,6 +874,8 @@ def tutorial_summary(details, enabled):
     if task:
         lines.append("Задание: " + str(task)[:300])
     lines.append(action)
+    if enabled and not details.get("tutorial_paused") and state != "completed" and details.get("tutorial_waiting"):
+        lines.append(" ".join(str(details["tutorial_waiting"]).split())[:160])
     if enabled and details.get("tutorial_action"):
         lines.append("Последнее действие: " + str(details["tutorial_action"])[:160])
     trace = details.get("tutorial_trace") or []
@@ -1232,8 +1261,11 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     context.args = []
     if action == "menu":
         await start(update, context)
-    elif action in ("mode:existing", "mode:auto"):
-        await begin_mode(update, context, action.split(":")[1])
+    elif action == "story":
+        await show_story(update, context)
+    elif action in ("mode:existing", "mode:auto", "story:existing", "story:auto"):
+        source, mode = action.split(":")
+        await begin_mode(update, context, mode, story=source == "story")
     elif action.startswith("count:"):
         await set_count(update, context, action.split(":", 1)[1])
     elif action == "saved":

@@ -12,8 +12,8 @@ from collections import deque
 from threading import Lock
 from pathlib import Path
 from transport_diagnostics import TutorialTransportDiagnostics
-from tutorial import normalize, slava_interaction_ready
-from slava import SlavaTutorial
+from tutorial import finite_point, normalize, slava_interaction_ready, slava_label
+from slava import GOALS, SlavaTutorial
 from tutorial_routes import TutorialRoutes
 
 ROOT = Path(__file__).resolve().parent
@@ -67,7 +67,7 @@ def launch(ip, port, nick, mode, password=None, proxy=None, tutorial=False):
     if proxy:
         env["_BBOT_WORKER_PROXY"] = proxy
     process = subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve()), str(profile), mode, "tutorial" if mode == "auto" and tutorial else "skip"],
+        [sys.executable, str(Path(__file__).resolve()), str(profile), mode, "tutorial" if tutorial else "skip"],
         cwd=engine, env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
@@ -87,7 +87,7 @@ def slava_dialog_allows_interaction(dialog):
                     for field in ("dialog_title", "dialog_info", "dialog_button1", "dialog_button2")))
 
 
-def slava_interaction_diagnostics(task, character, icons, labels, frozen, stage, attempted, npc_pending):
+def slava_interaction_diagnostics(task, character, icons, labels, frozen, stage, attempted, npc_pending, checkpoint=None):
     """Report readiness from the latest snapshot without changing the action."""
     if normalize(task) != "подойти к дяде славе" or not character:
         return None
@@ -101,7 +101,7 @@ def slava_interaction_diagnostics(task, character, icons, labels, frozen, stage,
         "target": character.get("target") is None,
         "already_attempted": not attempted,
         "dialog_id": slava_dialog_allows_interaction(dialog),
-        "npc_distance_or_label": slava_interaction_ready(task, icons, labels, character.get("position")),
+        "npc_distance_or_label": slava_interaction_ready(task, icons, labels, character.get("position"), checkpoint),
     }
     return {
         "stage": stage,
@@ -135,8 +135,16 @@ def is_tutorial_confirmation(dialog):
     )
 
 
+def saved_stage(path):
+    """Only disambiguate a goal that the server actually sends on re-entry."""
+    try:
+        stage = int(path.read_text(encoding="ascii"))
+    except (OSError, ValueError):
+        return 0
+    return stage if 1 <= stage <= len(GOALS) else 0
+
+
 def worker(profile, mode, tutorial=False):
-    tutorial = mode == "auto" and tutorial
     sys.path.insert(0, str(ENGINE))
     from bot import Bot
     from core import logger
@@ -166,6 +174,7 @@ def worker(profile, mode, tutorial=False):
     lock = Lock()
     spawn_options = None
     spawn_queued = False
+    spawn_choice_sent = False
     server_position = None
     auth_block = None
     network_failure = None
@@ -222,6 +231,9 @@ def worker(profile, mode, tutorial=False):
 
     routes = TutorialRoutes(tutorial_log) if tutorial else None
     driver = SlavaTutorial(routes, tutorial_log, interact) if tutorial else None
+    stage_path = profile.with_name("tutorial_stage.txt")
+    if tutorial and mode == "existing":
+        driver.resume_hint = saved_stage(stage_path)
 
     def set_screen(key, text, choices=()):
         with lock:
@@ -451,6 +463,11 @@ def worker(profile, mode, tutorial=False):
         nonlocal tutorial_quest_active, tutorial_task, answered_dialog
         if interface_id == InterfaceID.AUTH or not isinstance(data, dict):
             return
+        # PyRakBR emits onQuestTask only for a newly opened HUD. Updates can
+        # also carry a new main quest without an open flag.
+        if (tutorial and interface_id == InterfaceID.QUEST_TASK and data.get("o") != 1
+                and data.get("c") != 1 and isinstance(data.get("mq"), str)):
+            on_quest(api, data["mq"])
         if tutorial and interface_id == InterfaceID.CINEMATIC:
             transport_diagnostics.cinematic_update({"o": data.get("o"), "c": data.get("c"),
                                                     "ur": clean(data.get("ur"))})
@@ -546,14 +563,17 @@ def worker(profile, mode, tutorial=False):
 
     @emitter.on("onReceiveJSON", key=InterfaceID.SPAWN_SELECT, sync=True)
     def on_spawn_menu(api, interface_id, data):
-        nonlocal spawn_options
+        nonlocal spawn_options, spawn_choice_sent
         if not isinstance(data, dict):
             return
         with lock:
             if data.get("c") == 1:
                 spawn_options = None
+                spawn_choice_sent = False
                 note("Меню спавна закрыто сервером")
             elif isinstance(data.get("m"), list):
+                if data["m"] != spawn_options:
+                    spawn_choice_sent = False
                 spawn_options = data["m"]
                 note("Получено меню выбора спавна")
 
@@ -589,7 +609,7 @@ def worker(profile, mode, tutorial=False):
     @emitter.on("disconnect", sync=True)
     def on_disconnect(api):
         nonlocal answered_dialog, shop_trace_until
-        nonlocal spawn_options, spawn_queued, server_position, network_failure, last_failure
+        nonlocal spawn_options, spawn_queued, spawn_choice_sent, server_position, network_failure, last_failure
         nonlocal tutorial_seen, tutorial_quest_active, tutorial_skip_attempted, tutorial_skip_error
         nonlocal tutorial_confirmation_attempted, tutorial_confirmation_sent
         nonlocal tutorial_task
@@ -626,6 +646,7 @@ def worker(profile, mode, tutorial=False):
                                 "reason": "Получено уведомление сервера об отключении"}
             spawn_options = None
             spawn_queued = False
+            spawn_choice_sent = False
             server_position = None
             screen.clear()
             buttons.clear()
@@ -651,12 +672,21 @@ def worker(profile, mode, tutorial=False):
         for kind, args in pending:
             if kind == "reset":
                 driver.reset()
+                driver.resume_hint = saved_stage(stage_path)
             elif kind == "interior":
                 routes.interior_changed(*args)
             elif kind == "dialog":
                 driver.dialog(*args)
             else:
+                previous = driver.progress
                 driver.ui(api, *args)
+                if driver.progress != previous and driver.progress:
+                    temp = stage_path.with_suffix(".tmp")
+                    try:
+                        temp.write_text(str(driver.progress), encoding="ascii")
+                        temp.replace(stage_path)
+                    except OSError:
+                        tutorial_log("Не удалось сохранить номер этапа для следующего входа")
         # A server can send the shop dialog just before the objective changes.
         # Only reconsider the current, unanswered snapshot in that case.
         if driver.stage != previous_stage and driver.stage in (8, 18) and "dialog" not in driver.pending:
@@ -664,6 +694,33 @@ def worker(profile, mode, tutorial=False):
             if current.get("updated_at") != answered_dialog and current.get("dialog_title"):
                 driver.dialog(current.get("dialog_id"), current.get("dialog_style"), current["dialog_title"],
                               current.get("dialog_info", ""), current.get("updated_at"))
+
+    def prepare_story(api, auth_state):
+        nonlocal spawn_choice_sent
+        if auth_state not in ("authenticated", "submitted") or not api.session.connected:
+            return False
+        with lock:
+            menu = spawn_options
+            offered = [v for v in menu or [] if type(v) is int and 0 <= v < 10**9]
+            select = bool(offered) and not spawn_choice_sent and not (driver.paused or driver.manual)
+            if select:
+                spawn_choice_sent = True
+            position = server_position
+        if select:
+            if api.select_spawn(offered[0]):
+                tutorial_log(f"Выбран предложенный сервером спавн {offered[0]}")
+            else:
+                tutorial_log("Не удалось выбрать спавн. Доступен выбор в статусе")
+        if menu is not None:
+            return False
+        # Direct spawns can deliver a position and quest without a separate
+        # REQUEST_SPAWN RPC. MoveToCoord needs the native sync clock running.
+        if (driver.stage and not api.session.sync.enabled and finite_point(position)
+                and any(position) and api.session.server_info.spawn_response is None
+                and not (driver.paused or driver.manual)):
+            api.session.sync.start()
+            tutorial_log("Получены задание и координаты, запущена синхронизация движения")
+        return True
 
     def execute_control(api, auth_state):
         nonlocal control_result, players_view
@@ -799,17 +856,18 @@ def worker(profile, mode, tutorial=False):
                        "tutorial_transport": transport_diagnostics.snapshot() if tutorial else None,
                        "tutorial_interaction_check": slava_interaction_diagnostics(
                            tutorial_task, character, map_icons, nearby_labels, frozen, driver.move.state,
-                           driver.move.attempted, bool(npc_keys)
+                           driver.move.attempted, bool(npc_keys), checkpoint
                        ) if tutorial else None,
                        "tutorial_stage": driver.stage if tutorial else None,
                        "tutorial_paused": (driver.paused or driver.manual) if tutorial else False,
                        "tutorial_action": clean(driver.last_action) if tutorial else None,
+                       "tutorial_waiting": clean(driver.waiting) if tutorial else None,
                        "tutorial": (driver.state if tutorial else
                                     "skip_error" if tutorial_skip_error else
                                     "confirmation_sent" if tutorial_confirmation_sent else
                                     "confirmation_failed" if tutorial_confirmation_attempted else
                                     "skip_attempted" if tutorial_skip_attempted else "waiting_quest")
-                                   if mode == "auto" and (tutorial or tutorial_seen) else None,
+                                   if tutorial or (mode == "auto" and tutorial_seen) else None,
                        "spawn_queued": spawn_queued, "position": server_position,
                        "events": list(events),
                        "character": character, "frozen": frozen, "checkpoint": checkpoint,
@@ -903,6 +961,7 @@ def worker(profile, mode, tutorial=False):
                     if offered:
                         sent = bot.api.select_spawn(spawn_id)
                         with lock:
+                            spawn_choice_sent = bool(sent)
                             note(f"Выбор спавна {spawn_id}: " + ("поставлен в очередь" if sent else "не отправлен"))
                     else:
                         with lock:
@@ -947,14 +1006,17 @@ def worker(profile, mode, tutorial=False):
                 if tutorial:
                     with lock:
                         cp, icons, labels, blocked = checkpoint, map_icons.copy(), nearby_labels, frozen
+                        if cp is None and race_checkpoint:
+                            cp = race_checkpoint["position"]
                         has_npc = bool(npc_keys)
                     try:
                         dialog = bot.api.GetDialog()
                         dialog_open = (not slava_dialog_allows_interaction(dialog)
                                        and (not answered_dialog or dialog.get("updated_at") != answered_dialog))
+                        active = prepare_story(bot.api, auth_state)
                         driver.tick(bot.api, checkpoint=cp, icons=icons, labels=labels, frozen=blocked,
                                     npc_open=has_npc, dialog_open=dialog_open,
-                                    active=auth_state in ("authenticated", "submitted"))
+                                    active=active)
                     except (ValueError, KeyError, TypeError, RuntimeError, OverflowError, AttributeError) as exc:
                         driver.control(bot.api, "halt")
                         tutorial_log("Ошибка действия обучения: " + type(exc).__name__)
@@ -981,7 +1043,7 @@ def worker(profile, mode, tutorial=False):
                             if distance <= 100:
                                 labels.append({"id": label_id, "text": clean(label.get("text"))[:120],
                                                "position": [round(v, 2) for v in point], "distance": round(distance, 1)})
-                        labels = sorted(labels, key=lambda item: item["distance"])[:10]
+                        labels = sorted(labels, key=lambda item: (not slava_label(item["text"]), item["distance"]))[:10]
                         with lock:
                             old = {item["id"] for item in nearby_labels}
                             for item in labels:

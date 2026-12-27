@@ -74,7 +74,8 @@ class BotAPI(JsonAPI):
                     self.session.json_ui.on_cinematic_sent()
 
             if packet_id == PacketID.RPC and body:
-                parsed = RPC.read_rpc(body)
+                # Outbound RPCs can have a different layout from server events.
+                parsed = RPC.read_rpc(body, parse_payload=False)
 
                 if parsed is None:
                     logger.debug(

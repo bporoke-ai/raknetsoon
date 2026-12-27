@@ -1038,10 +1038,17 @@ RPC_PARSERS = {
 
 
 
-RPC_PARSERS[362] = ("give_player_money", RPCParser.give_player_money)
+RPC_PARSERS[RPCConstants.SCR_GIVE_PLAYER_MONEY] = ("give_player_money", RPCParser.give_player_money)
 RPC_PARSERS[319] = ("connection_rejected", RPCParser.connection_rejected)
-RPC_PARSERS[421] = ("init_game", RPCParser.init_game)
+RPC_PARSERS[RPCConstants.INIT_GAME] = ("init_game", RPCParser.init_game)
 RPC_PARSERS[309] = ("delete_3d_text_label", RPCParser.delete_3d_text_label)
+
+# Two IDs also carry parameterless events. Only a declared zero-length body
+# selects these handlers. A truncated nonempty body remains a parse error.
+_EMPTY_RPC_PARSERS = {
+    RPCConstants.DISABLE_CHECKPOINT: ("disable_checkpoint", RPCParser.disable_checkpoint),
+    RPCConstants.SCR_REMOVE_PLAYER_FROM_VEHICLE: ("remove_player_from_vehicle", RPCParser.remove_player_from_vehicle),
+}
 
 
 class RPC:
@@ -1074,6 +1081,8 @@ class RPC:
         payload: bytes
     ) -> tuple[dict | None, BitStream | None]:
         entry = RPC_PARSERS.get(rpc_id)
+        if not payload:
+            entry = _EMPTY_RPC_PARSERS.get(rpc_id, entry)
 
         if entry is None:
             return None, None
@@ -1097,7 +1106,7 @@ class RPC:
         return parsed, payload_bs
 
     @staticmethod
-    def read_rpc(data: bytes) -> dict | None:
+    def read_rpc(data: bytes, *, parse_payload: bool = True) -> dict | None:
 
         if len(data) < 2:
             return None
@@ -1123,10 +1132,7 @@ class RPC:
             payload_value = bs.read_bits(bitlen)
             payload_bytes = RPC._bits_to_bytes(payload_value, bitlen)
 
-            parsed_payload, payload_bs = RPC._parse_payload(
-                rpc_id,
-                payload_bytes
-            )
+            parsed_payload = RPC._parse_payload(rpc_id, payload_bytes)[0] if parse_payload else None
 
             return {
                 "rpc_id": rpc_id,

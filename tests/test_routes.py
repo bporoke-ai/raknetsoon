@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from tutorial_routes import ROUTES, Route, TutorialRoutes, route_for
+from tutorial_routes import CALL_WAIT, ROUTES, Route, TutorialRoutes, route_for
 
 
 class RouteFilesTest(unittest.TestCase):
@@ -103,6 +103,116 @@ class SchedulerTest(unittest.TestCase):
                            call_done=called, frozen=frozen)
         self.scheduler.send_vehicle_sync()
 
+    def drive_until(self, stage, condition, **options):
+        for _ in range(4000):
+            self.step(stage, **options)
+            if condition():
+                return
+        self.fail(f"Stage {stage} stalled. Last events: {self.log[-4:]}")
+
+    def approach_end(self, stage, route, frames=20, **options):
+        end = len(self.routes.routes[route].times)
+        self.drive_until(stage, lambda: self.routes.section == route and self.routes.index >= end - frames,
+                         **options)
+        self.assertFalse(self.routes.arrived_at(route))
+
+    def test_early_goals_preserve_driving_until_exit(self):
+        for route, next_goal in ((7, 8), (15, 16)):
+            with self.subTest(route=route):
+                self.player.update_position(*self.routes.start_position(route))
+                self.approach_end(route, route, frames=50, called=False)
+                self.drive_until(next_goal, lambda: self.routes.arrived_at(route), called=False)
+                self.assertEqual(self.player.get_velocity(), (0, 0, 0))
+
+    def test_styling_and_refuelling_chain(self):
+        self.player.update_position(*self.routes.start_position(12))
+        self.approach_end(12, 12)
+        self.drive_until(13, lambda: self.routes.arrived_at(12))
+        before = self.player.get_position()
+        self.now += 60
+        self.step(13)
+        self.assertEqual(self.player.get_position(), before)
+        self.player.update_position(*self.routes.start_position(13))
+        self.approach_end(13, 13, frames=70)
+        self.approach_end(14, 13, frames=25)
+        self.approach_end(15, 15, frames=40)
+        self.assertTrue(self.routes.arrived_at(13))
+        self.drive_until(16, lambda: self.routes.arrived_at(15))
+
+    def test_styling_transfer_takes_precedence_over_final_frames(self):
+        self.player.update_position(*self.routes.start_position(12))
+        self.approach_end(12, 12)
+        self.player.interior = 1
+        before = self.player.get_position()
+        for _ in range(10):
+            self.step(13)
+        self.assertEqual(self.player.get_position(), before)
+        self.player.update_position(*self.routes.start_position(13))
+        self.player.interior = 0
+        self.step(13)
+        self.assertEqual(self.routes.section, 13)
+        self.assertEqual(self.player.get_position(), self.routes.start_position(13))
+
+    def test_both_trips_and_early_mine_entry(self):
+        for first, last in ((20, 22), (28, 29)):
+            with self.subTest(first=first):
+                self.player.update_position(*self.routes.start_position(first))
+                for stage in range(first, last):
+                    for _ in range(75):
+                        self.step(stage)
+                self.drive_until(last, lambda: self.routes.arrived_at(first))
+                before = self.player.get_position()
+                for _ in range(20):
+                    self.step(last, accepted=True)
+                self.assertEqual(self.player.get_position(), before)
+                self.assertFalse(self.routes.arrived_at(last))
+                self.player.update_position(*self.routes.start_position(last))
+                self.approach_end(last, last, accepted=True)
+                self.drive_until(23 if last == 22 else 29, lambda: self.routes.arrived_at(last))
+
+    def test_already_transferred_can_resume_without_old_prompt(self):
+        for stage in (22, 29):
+            with self.subTest(stage=stage):
+                self.routes.reset()
+                self.step(stage)
+                self.now += 30
+                self.step(stage)
+                self.assertNotEqual(self.routes.section, stage)
+                self.player.update_position(*self.routes.start_position(stage))
+                self.drive_until(stage, lambda: self.routes.arrived_at(stage))
+
+    def test_return_on_foot_after_transfer_without_old_prompt(self):
+        self.scheduler.session._sender.send = Mock()
+        self.player.set_onfoot()
+        self.player.update_position(*self.routes.start_position(29))
+        for _ in range(25):
+            self.now += .1
+            self.routes.update(29, active=True, trip_accepted=False, call_done=True, frozen=False)
+            self.scheduler.send_player_sync()
+        self.assertTrue(self.routes.lost_car)
+
+    def test_pause_resume_and_temporarily_hidden_hud(self):
+        self.player.update_position(*self.routes.start_position(7))
+        self.approach_end(7, 7, frames=500)
+        before, index = self.player.get_position(), self.routes.index
+        self.step(0, active=False)
+        self.now += 60
+        self.step(7, frozen=True)
+        self.assertEqual(self.player.get_position(), before)
+        self.step(7)
+        self.assertEqual(self.routes.index, index)
+        self.drive_until(7, lambda: self.routes.arrived_at(7))
+
+    def test_missing_call_does_not_stall_and_paused_time_is_excluded(self):
+        self.player.update_position(*self.routes.start_position(7))
+        self.approach_end(7, 7, frames=50, called=False)
+        self.step(7, active=False, called=False)
+        self.now += 120
+        self.step(7, called=False)
+        self.assertEqual(self.routes.call_wait, 0)
+        self.drive_until(7, lambda: self.routes.arrived_at(7), called=False)
+        self.assertGreaterEqual(self.routes.call_wait, CALL_WAIT)
+
     def test_entire_routes_and_live_player_fields(self):
         for stage, route in self.routes.routes.items():
             with self.subTest(stage=stage):
@@ -178,6 +288,18 @@ class SchedulerTest(unittest.TestCase):
         self.step(13)
         self.assertTrue(self.routes.blocked)
         self.assertEqual(self.player.get_position(), old)
+
+    def test_styling_interior_after_objective_change(self):
+        self.player.update_position(*self.routes.start_position(12))
+        self.drive_until(12, lambda: self.routes.arrived)
+        old = self.player.get_position()
+        self.step(13)
+        self.player.interior = 1
+        self.step(13)
+        self.assertEqual(self.player.get_position(), old)
+        self.player.interior = 0
+        self.step(13)
+        self.assertEqual(self.player.get_position(), self.routes.start_position(13))
 
     def test_fuel_exit_requires_nearby_position(self):
         self.routes.completed.add(13)

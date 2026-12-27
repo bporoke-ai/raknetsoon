@@ -26,7 +26,7 @@ from samp.session import SampSession
 
 
 class WorkerTests(unittest.TestCase):
-    def run_worker(self, scenario, duration, step=1):
+    def run_worker(self, scenario, duration, step=1, *, mode="auto", resume_stage=None):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         profile = Path(temp.name) / "account.json"
@@ -36,6 +36,9 @@ class WorkerTests(unittest.TestCase):
         }))
         status = profile.with_name("status.json")
         state = profile.with_name("state.json")
+        self.progress = profile.with_name("tutorial_stage.txt")
+        if resume_stage is not None:
+            self.progress.write_text(str(resume_stage))
         snapshots = {}
         signals = {}
         clock = Mock(wraps=time)
@@ -58,7 +61,9 @@ class WorkerTests(unittest.TestCase):
             session = client
             session.protocol.send_with_header = outgoing
             session.connected = True
-            session.registration.state = "submitted"
+            session.registration.clock = clock.monotonic
+            if mode == "auto":
+                session.registration.state = "submitted"
             scenario(0, ui, rpc, packets(), session)
             return True
 
@@ -70,6 +75,7 @@ class WorkerTests(unittest.TestCase):
             if now >= duration:
                 signals[signal.SIGTERM](signal.SIGTERM, None)
             else:
+                session.registration.tick()
                 scenario(clock.monotonic.return_value, ui, rpc, packets(), session)
 
         clock.sleep.side_effect = advance
@@ -91,7 +97,7 @@ class WorkerTests(unittest.TestCase):
             patch.object(rakbot, "time", clock),
             patch.object(rakbot, "SlavaTutorial", driver),
         ):
-            result = rakbot.worker(profile, "auto", tutorial=True)
+            result = rakbot.worker(profile, mode, tutorial=True)
 
         final = json.loads(status.read_text())
         self.assertEqual(result, 0, final["failure"])
@@ -100,6 +106,48 @@ class WorkerTests(unittest.TestCase):
         for raw, summary in [*snapshots.values(), (status.read_text(), state.read_text())]:
             self.assertNotIn(password, raw + summary)
         return final, snapshots, packets()
+
+    def test_existing_account_waits_for_current_goal_then_resumes_after_mine(self):
+        def scenario(now, ui, rpc, packets, session):
+            if now == 0:
+                ui(38, o=1, r=1)
+            elif now == 1:
+                ui(38, t=0)
+                ui(50, o=1, m=["bad", -7, 4, 9])
+            elif now == 2:
+                ui(50, o=1, m=["bad", -7, 4, 9])
+            elif now == 3:
+                ui(50, c=1)
+            elif now == 4:
+                ui(39, mq="Сесть в автомобиль")
+
+        final, snapshots, packets = self.run_worker(scenario, 7, mode="existing", resume_stage=27)
+        self.assertEqual(packets, [
+            build_json_packet(38, {"t": 6, "s": "777777", "r": 0}),
+            build_json_packet(50, {"t": 4}),
+        ])
+        self.assertEqual(json.loads(snapshots[3][0])["tutorial_stage"], 0)
+        self.assertEqual(final["tutorial_stage"], 28)
+        self.assertEqual(final["tutorial_task"], "Сесть в автомобиль")
+        self.assertEqual(rakbot.saved_stage(self.progress), 28)
+
+    def test_saved_progress_cannot_override_the_server_task(self):
+        def scenario(now, ui, rpc, packets, session):
+            if now == 0:
+                ui(38, o=1, r=1)
+            if now == 1:
+                ui(38, t=0)
+                ui(39, o=1, mq="Подойти к дяде Славе")
+                ui(39, c=1)
+                ui(63, o=1, n="Дядя Слава", b=[{"bk": 11}])
+            if now == 5:
+                ui(63, c=1)
+                ui(39, mq="Перекусить в уличном киоске")
+
+        final, _, packets = self.run_worker(scenario, 7, mode="existing", resume_stage=30)
+        self.assertEqual(final["tutorial_stage"], 2)
+        self.assertEqual(rakbot.saved_stage(self.progress), 2)
+        self.assertEqual(packets[1:], [build_json_packet(63, {"bk": 11})])
 
     def test_auto_tutorial_handles_npc_and_kiosk_once(self):
         def scenario(now, ui, rpc, packets, session):

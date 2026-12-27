@@ -1,10 +1,12 @@
-"""Conservative tutorial decisions based on observed quest and NPC text."""
+"""Walking, world interactions and boarding for the «Дядя Слава» storyline."""
 import math
 import re
 
 
 def normalize(text):
-    return " ".join(re.sub(r"\{[0-9a-fA-F]{6,8}\}", "", str(text or "")).casefold().replace('"', "'").replace("«", "'").replace("»", "'").split())
+    value = re.sub(r"\{[0-9a-fA-F]{6,8}\}", "", str(text or ""))
+    value = value.casefold().replace("ё", "е").replace("–", "-").replace("—", "-")
+    return " ".join(re.sub(r'[«»“”"’]', "'", value).split())
 
 
 def finite_point(point):
@@ -12,35 +14,38 @@ def finite_point(point):
             and all(type(v) in (float, int) and math.isfinite(v) for v in point))
 
 
-def slava_marker(icons, labels):
-    """Find a unique server marker corroborated by the named NPC's 3D label."""
-    matches = [label["position"] for label in labels if finite_point(label.get("position"))
-               and normalize(label.get("text")) == "дядя слава подойдите для взаимодействия"]
-    if len(matches) != 1:
-        return None
-    candidates = []
-    for marker in icons.values():
-        if marker.get("type") != 85 or marker.get("style") != 0:
-            continue
-        point = marker.get("position")
-        if not finite_point(point):
-            continue
-        if math.dist(point, matches[0]) <= 4:
-            candidates.append(point)
-    if len(candidates) != 1:
-        return None
-    return candidates[0], matches[0]
+def slava_label(text):
+    return bool(re.match(r"^дядя\s+слава\b", normalize(text)))
 
 
-def slava_interaction_ready(task, icons, labels, position):
+def slava_target(icons, labels, checkpoint, pos):
+    """Prefer a named NPC. The server may stream the label later than the goal."""
+    if not finite_point(pos):
+        return None
+    names = [entry["position"] for entry in labels
+             if slava_label(entry.get("text")) and finite_point(entry.get("position"))
+             and abs(entry["position"][2] - pos[2]) <= 5]
+    target = quest_point(checkpoint, icons)
+    if len(names) == 1:
+        # A floating label is above the NPC. Use the ground height from the
+        # nearby quest marker, or the current walking plane if there is none.
+        x, y, _ = names[0]
+        z = target[2] if target and math.dist(target[:2], (x, y)) <= 4 else pos[2]
+        return x, y, z
+    # The kiosk marker can outlive the meal. Do not retry the NPC interaction
+    # at the counter while waiting for the new checkpoint.
+    for candidate in (target, quest_point(None, icons)):
+        if candidate and math.dist(candidate[:2], PICKUP_XY[2]) >= 1 and math.dist(pos, candidate) <= 55:
+            return candidate
+    return None
+
+
+def slava_interaction_ready(task, icons, labels, position, checkpoint=None):
     """Conservative local readiness check, not a server interaction radius."""
     if normalize(task) != "подойти к дяде славе":
         return False
-    match = slava_marker(icons, labels)
-    if match is None:
-        return False
-    point = match[0]
-    return finite_point(position) and math.dist(position, point) <= 1.0
+    point = slava_target(icons, labels, checkpoint, position)
+    return point is not None and math.dist(position, point) <= 1.0
 
 
 def kiosk_marker(task, icons, pickups):
@@ -119,15 +124,22 @@ class TutorialMovement:
         self.reset_stage()
 
     def reset_stage(self):
+        self.last_point = None
+        self.walk_attempts = 0
+        self.retry_after = 0
         self.attempted = False
+        self.interactions = 0
+        self.interact_after = 0
         self.last_pickup = float("-inf")
         self.pickups = 0
         self.near_since = None
         self.pickup_id = None
+        self.door_id = None
         self.kiosk_interacted = False
         self.mine_working = False
         self.next_scan = 0
         self.state = "waiting_checkpoint"
+        self.reason = ""
 
     def stop(self, api):
         if self.movement is not None:
@@ -138,12 +150,26 @@ class TutorialMovement:
             return stopped
         return False
 
-    def _walk(self, api, position, point, limit=40):
+    def _walk(self, api, position, point, now):
         if not finite_point(point):
+            self.reason = "Жду координаты цели от сервера"
             return
-        if not 0.45 < math.dist(position, point) <= limit or abs(position[2] - point[2]) > 4:
+        distance = math.dist(position, point)
+        if distance <= 0.45:
+            self.reason = "На месте, жду взаимодействие или новое задание"
+            return
+        if distance > 55 or abs(position[2] - point[2]) > 4:
+            self.reason = f"Цель в {distance:.1f} м, жду ближайшую путевую точку"
+            return
+        if self.last_point is None or math.dist(self.last_point, point) > 0.25:
+            self.walk_attempts = 0
+        elif self.walk_attempts >= 3 or now < self.retry_after:
+            self.reason = "Движение прервано, жду обновления цели"
             return
         self.movement = api.MoveToCoord(*point, mode="walk", completion_distance=0.25, stop_on_dialog=True)
+        self.last_point = tuple(point)
+        self.walk_attempts += 1
+        self.retry_after = now + 2.0
         self.state = "walk_started"
         self.log("Иду к точке " + ", ".join(f"{v:.2f}" for v in point))
 
@@ -183,7 +209,7 @@ class TutorialMovement:
                 return
         if math.dist(pos[:2], point[:2]) > 0.8 or abs(pos[2] - point[2]) > 2:
             self.near_since = None
-            self._walk(api, pos, point)
+            self._walk(api, pos, point, now)
             return
         if self.near_since is None:
             self.near_since = now
@@ -223,6 +249,28 @@ class TutorialMovement:
                 self._send_pickup(api, pickup[0], stage, now, manual=manual)
         return True
 
+    def _shop_door(self, api, pos, point, icons, now):
+        # Stage 8 can arrive before the first shop's interior. Only use the
+        # exterior door near the parked car, and keep it out of the counter count.
+        parking = self.routes.start_position(12)
+        if parking and math.dist(pos, parking) > 55:
+            self.reason = "Жду прибытия к магазину 24/7"
+            return
+        if not point or math.dist(pos, point) > 55:
+            point = quest_point(None, icons)
+        if point and math.dist(pos, point) <= 1.5:
+            pickup = nearby_pickup(api.getallpickups(), point[:2], pos, 0.75)
+            if pickup:
+                key, point = pickup
+                if math.dist(pos, point) <= 0.6:
+                    if self.door_id != key:
+                        api.SendPickup(key)
+                        self.door_id = key
+                        self.state = "pickup_requested"
+                        self.log(f"Вход в магазин 24/7, объект {key}")
+                    return
+        self._walk(api, pos, point, now)
+
     def request_pickup(self, api, stage, now):
         if stage not in PICKUP_XY or self.mine_working or api.getbotsyncstate() != "onfoot":
             return False
@@ -239,9 +287,10 @@ class TutorialMovement:
             return False
         return self._send_pickup(api, pickup[0], stage, now, manual=True)
 
-    def _enter(self, api, stage, position):
+    def _enter(self, api, stage, position, now):
         start = self.routes.start_position(ENTER_CAR[stage])
         if start is None:
+            self.reason = "Нет координат начала маршрута"
             return
         cars = {}
         for vehicle, data in api.getallvehicles().items():
@@ -255,10 +304,11 @@ class TutorialMovement:
             vehicle = next(iter(cars))
         else:
             self.state = "waiting_car"
+            self.reason = "У начала маршрута несколько машин" if cars else "Жду появления учебной машины"
             return
         point = cars[vehicle]
         if math.dist(position, point) > 2.5:
-            self._walk(api, position, point, limit=55)
+            self._walk(api, position, point, now)
             return
         self.attempted = True
         if api.setbotvehicle(vehicle):
@@ -273,6 +323,7 @@ class TutorialMovement:
         if frozen or now < self.next_scan:
             return
         self.next_scan = now + 0.25
+        self.reason = ""
         if api.getbottargetposition() is not None:
             return
         sync = api.getbotsyncstate()
@@ -285,12 +336,14 @@ class TutorialMovement:
                     self.log("Вышел из автомобиля в конце маршрута")
             return
         if sync != "onfoot" or self.attempted:
+            if self.interactions >= 3:
+                self.reason = "Жду диалог Дяди Славы. Повторить можно через «Взаимодействие»"
             return
         pos = api.getbotposition()
         if not finite_point(pos):
             return
         if stage in ENTER_CAR:
-            self._enter(api, stage, pos)
+            self._enter(api, stage, pos, now)
             return
         if stage not in WALK_STAGES:
             return
@@ -299,25 +352,28 @@ class TutorialMovement:
             self._kiosk(api, pos, point, icons, now)
             return
         if stage in (1, 3, 29):
-            match = slava_marker(icons, labels)
-            if match:
-                marker, label = match
-                point = marker if stage == 1 else (label[0], label[1], marker[2])
-                if math.dist(pos, point) <= 1.0:
-                    self.attempted = True
+            point = slava_target(icons, labels, checkpoint, pos)
+            if point and math.dist(pos, point) <= 1.0:
+                if now >= self.interact_after:
                     self.interact(api)
+                    self.interactions += 1
+                    self.interact_after = now + 5.0
+                    self.attempted = self.interactions >= 3
                     self.state = "interaction_requested"
-                    self.log("Дядя Слава, жду диалог")
-                    return
-            if stage == 29 and self.routes.lost_car and (not match or math.dist(pos, point) > 40):
+                    self.log(f"Обращение к Дяде Славе, попытка {self.interactions} из 3")
+                return
+            if stage == 29 and self.routes.lost_car and (not point or math.dist(pos, point) > 40):
                 point = self.routes.walk_to_uncle(pos) or point
-            self._walk(api, pos, point)
+            self._walk(api, pos, point, now)
             return
 
+        if stage in (7, 8) and abs(pos[2] - SHOP_POINT[2]) > 2:
+            self._shop_door(api, pos, point, icons, now)
+            return
         if stage in SHOP_STAGES:
             # The counter's pickup can appear only after entering the interior.
             if self.near_since is None:
-                self._walk(api, pos, SHOP_POINT if abs(pos[2] - SHOP_POINT[2]) <= 2 else point)
+                self._walk(api, pos, SHOP_POINT if abs(pos[2] - SHOP_POINT[2]) <= 2 else point, now)
             return
 
         pickup = None
@@ -325,6 +381,10 @@ class TutorialMovement:
             pickups = api.getallpickups()
             if stage in PICKUP_XY and not self.mine_working:
                 pickup = nearby_pickup(pickups, PICKUP_XY[stage], pos, 5 if stage in (4, 16, 17, 24) else 3)
+            if stage == 4 and not pickup and math.dist(pos[:2], PICKUP_XY[4]) <= 55:
+                # The kiosk can remain streamed while the parking object loads.
+                self._walk(api, pos, (*PICKUP_XY[4], pos[2]), now)
+                return
             if self.mine_working and point and math.dist(point[:2], PICKUP_XY[24]) < 1:
                 return
             if not pickup and point:
@@ -336,4 +396,4 @@ class TutorialMovement:
                 return
         elif stage in (10, 19) and abs(pos[2] - SHOP_POINT[2]) <= 2:
             point = (*PICKUP_XY[stage], SHOP_POINT[2])
-        self._walk(api, pos, point, limit=55 if stage == 16 else 40)
+        self._walk(api, pos, point, now)

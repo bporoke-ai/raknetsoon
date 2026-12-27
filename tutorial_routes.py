@@ -13,6 +13,10 @@ ROUTES = {
     20: "arzamas", 22: "mine_approach", 28: "return", 29: "uncle_approach",
 }
 SPEED = 1.25  # The source plays its recorded positions and velocities at this rate.
+# A new objective can arrive before the last braking frames of a drive.
+PREVIOUS_ROUTE = {8: 7, 13: 12, 14: 13, 15: 13, 16: 15}
+APPROACH_ROUTE = {22: 22, 23: 22, 29: 29}
+CALL_WAIT = 35.0  # Allow up to 30 seconds for UI 114 plus the phone answer.
 HEADER = struct.Struct("<4sH")
 # Leave the vehicle ID, health, weapons and trailer fields to the live session.
 FRAME = struct.Struct("<fB2xhhH10f17x")
@@ -109,7 +113,8 @@ class TutorialRoutes:
             self.completed = set()
             self.styling_inside = self.styling_exited = False
             self.refuel_vehicle = None
-            self.enabled = self.call_done = False
+            self.enabled = False
+            self.stage = None
             self.last_velocity = None
             self.updated = 0.0
             self._select(None)
@@ -121,6 +126,8 @@ class TutorialRoutes:
         self.last_tick = None
         self.index = 0
         self.waiting = self.blocked = False
+        self.call_done = False
+        self.call_wait = 0.0
         self.transfer_due = None
         self.lost_since = None
         self._lost_car = False
@@ -135,7 +142,10 @@ class TutorialRoutes:
             self._observe_interior(interior_id)
 
     def _observe_interior(self, interior_id):
-        if self.section == 12 and 12 in self.completed and interior_id == 1:
+        # Either event can arrive first: the new objective or the interior.
+        approaching = self.section == 12 and (12 in self.completed or self.vehicle is not None)
+        awaiting_exit = self.section == 13 and 12 in self.completed and self.vehicle is None
+        if interior_id == 1 and (approaching or awaiting_exit):
             self.styling_inside = True
             self.styling_exited = False
         elif self.styling_inside and interior_id == 0:
@@ -146,14 +156,18 @@ class TutorialRoutes:
         with self.lock:
             self.last_tick = None
             self._observe_interior(player.interior)
-            if self.section != 29 or self._lost_car or 29 in self.completed:
+            if self.stage != 29 or self._lost_car or 29 in self.completed:
                 return
             now = self.clock()
             x, y, z = player.get_position()
             if (not self.enabled or player.frozen or now - self.updated > 1
                     or not (15 < z < 60 and math.hypot(x - 2768.04, y + 1994.95) < 35)):
                 self.lost_since = None
-            elif self.lost_since is None:
+                return
+            if self.section != 29:
+                # The server may have moved the character without the vehicle.
+                self._select(29)
+            if self.lost_since is None:
                 self.lost_since = now
             elif now - self.lost_since >= 2:
                 self._lost_car = self.blocked = True
@@ -161,22 +175,32 @@ class TutorialRoutes:
 
     def update(self, stage, *, active, call_done, trip_accepted, frozen):
         """Called by the worker. Only the scheduler thread changes the player."""
-        section = route_for(stage, trip_accepted)
         with self.lock:
-            # Stage 14 is the refuelling stop. Retain the arrival flag,
-            # but never start or continue the approach during refuelling.
-            if stage == 14 and 13 not in self.completed:
-                section = None
-            if section != self.section:
-                self._select(section)
             self.updated = self.clock()
-            if section in (22, 29) and self.transfer_due is None:
-                self.transfer_due = self.updated + 2.5
             self.enabled = active and not frozen
-            self.call_done = call_done
             if not self.enabled:
                 self.lost_since = None
                 self.last_tick = None
+            if not active and not stage:
+                # Hiding the quest HUD during a pause must not rewind the drive.
+                return
+            self.stage = stage
+            section = route_for(stage, trip_accepted)
+            if self.section is not None and self.section == APPROACH_ROUTE.get(stage):
+                # A position update can precede the trip confirmation.
+                section = self.section
+            elif (self.vehicle is not None and self.section == PREVIOUS_ROUTE.get(stage)
+                  and self.section not in self.completed and not self.blocked):
+                section = self.section
+            elif stage == 14 and 13 not in self.completed:
+                # Finish an active approach, but don't start it during refuelling.
+                section = None
+            if section != self.section:
+                self._select(section)
+            if section in (22, 29) and trip_accepted and self.transfer_due is None:
+                self.transfer_due = self.updated + 2.5
+            if section == 7 and (call_done or stage == 8):
+                self.call_done = True
 
     def _advance(self, player, stream):
         with self.lock:
@@ -188,14 +212,30 @@ class TutorialRoutes:
             if self.last_velocity == (player.vehicle_id, player.get_velocity()):
                 player.reset_velocity()
             self.last_velocity = None
-            route = self.routes.get(self.section)
-            if (not route or not self.enabled or self.blocked or self.section in self.completed
-                    or now - self.updated > 1 or player.frozen or player.interior or player.has_position_target()
+            if (not self.enabled or now - self.updated > 1 or player.frozen or player.interior
+                    or player.has_position_target()
                     or player.sync_state != "vehicle" or player.seat_id != 0
                     or not 0 < player.vehicle_id < 65535):
                 self.last_tick = None
                 return None, None
 
+            position = player.get_position()
+            approach = APPROACH_ROUTE.get(self.stage)
+            if approach is not None and approach != self.section:
+                # Resume after a transfer when its notification was lost.
+                # Without confirmation, require an actual position at the start.
+                start = self.start_position(approach)
+                if start is not None and math.dist(position, start) <= 5:
+                    self._select(approach)
+            elif self.section == 12 and self.stage == 13:
+                # Leaving the styling interior supersedes any braking frames.
+                start = self.start_position(13)
+                if self.styling_exited or (start is not None and math.dist(position, start) <= 5):
+                    self._select(13)
+
+            route = self.routes.get(self.section)
+            if not route or self.blocked or self.section in self.completed:
+                return None, None
             if self.vehicle is not None and player.vehicle_id != self.vehicle:
                 self.blocked = True
                 return None, f"Маршрут {self.section} остановлен. Сменился автомобиль"
@@ -206,7 +246,7 @@ class TutorialRoutes:
 
             # Native coordinates can lag behind a confirmed transition. Only
             # allow a stale position on the first frame of the new route.
-            distance = math.dist(player.get_position(), route.motion(self.index)[1])
+            distance = math.dist(position, route.motion(self.index)[1])
             transition = (
                 (self.section == 13 and self.styling_exited)
                 or (self.section == 15 and player.vehicle_id == self.refuel_vehicle)
@@ -227,12 +267,20 @@ class TutorialRoutes:
             if self.vehicle is None:
                 self.vehicle = player.vehicle_id
                 note = f"Маршрут {self.section} начат, автомобиль {self.vehicle}"
-            if self.last_tick is not None:
-                self.elapsed += SPEED * max(0.0, now - self.last_tick)
+            dt = 0 if self.last_tick is None else max(0.0, now - self.last_tick)
             self.last_tick = now
             limit = len(route.times) - 1
             if self.section == 7 and not self.call_done:
-                limit = max(0, len(route.times) - 50)
+                gate = max(0, len(route.times) - 50)
+                if self.index == gate:
+                    self.call_wait += dt
+                    if self.call_wait < CALL_WAIT:
+                        return None, None
+                    self.call_done = True
+                    note = f"Звонок Дяди Славы не получен за {CALL_WAIT:g} с, завершаю путь до магазина"
+                else:
+                    limit = gate
+            self.elapsed += SPEED * dt
             # Do not jump ahead after a slow tick or while waiting for the call.
             target = bisect_right(route.times, self.elapsed) - 1
             self.index = min(target, self.index + 2, limit)
@@ -250,7 +298,7 @@ class TutorialRoutes:
                     self.refuel_vehicle = player.vehicle_id
                 return None, f"Маршрут {self.section} завершён"
             if self.index == limit:
-                return None, note
+                return None, "У магазина жду окончания звонка Дяди Славы"
             player.update_vehicle_velocity(*(v * SPEED for v in velocity))
             self.last_velocity = (self.vehicle, player.get_velocity())
             return route.controls(self.index), note
