@@ -1,6 +1,13 @@
-"""Passive diagnostics for two known tutorial payloads."""
+"""Delivery diagnostics for tutorial requests."""
 import time
 from threading import Lock
+
+
+def reliability_label(code):
+    """Format the sender's recorded value, including snapshots from older workers."""
+    if type(code) is not int:
+        return ""
+    return {2: "RELIABLE (2)", 3: "RELIABLE_ORDERED (3)"}.get(code, str(code))
 
 
 class TutorialTransportDiagnostics:
@@ -8,6 +15,7 @@ class TutorialTransportDiagnostics:
         self.lock = Lock()
         self.records = {}
         self.cinematic = {}
+        self.watched = {}
 
     @staticmethod
     def timestamp():
@@ -28,6 +36,18 @@ class TutorialTransportDiagnostics:
         with self.lock:
             self.records.clear()
             self.cinematic.clear()
+            self.watched.clear()
+
+    def begin_kiosk(self):
+        """Forget only earlier kiosk receipts, without marking any new requests."""
+        with self.lock:
+            self.records = {k: v for k, v in self.records.items() if not k.startswith("kiosk_")}
+            self.watched = {k: v for k, v in self.watched.items() if not v.startswith("kiosk_")}
+
+    def watch(self, payload, name):
+        with self.lock:
+            self.watched[payload] = name
+            self.records[name] = {"requested_at": self.timestamp()}
 
     def snapshot(self):
         with self.lock:
@@ -41,7 +61,8 @@ class TutorialTransportDiagnostics:
         def sent(data, meta):
             with self.lock:
                 for entry in meta.get("entries", ()):
-                    name = payloads.get(entry.get("original_payload"))
+                    payload = entry.get("original_payload")
+                    name = self.watched.get(payload) or payloads.get(payload)
                     if name is None:
                         continue
                     number = entry.get("message_number")
