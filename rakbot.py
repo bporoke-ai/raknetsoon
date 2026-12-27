@@ -96,7 +96,7 @@ def slava_interaction_diagnostics(task, character, icons, labels, frozen, stage,
     checks = {
         "npc_pending": not npc_pending,
         "stage": stage in ("waiting_checkpoint", "walk_started"),
-        "frozen": frozen is False,
+        "frozen": frozen is not True,
         "sync": character.get("sync") == "onfoot",
         "target": character.get("target") is None,
         "already_attempted": not attempted,
@@ -314,6 +314,12 @@ def worker(profile, mode, tutorial=False):
             if tutorial:
                 tutorial_trace.append(f"Checkpoint: {checkpoint}")
 
+    @emitter.on("OnSetInterior", sync=True)
+    def on_interior(api, interior_id):
+        if tutorial:
+            with lock:
+                tutorial_events.append(("interior", (interior_id,)))
+
     @emitter.on("OnDisableCheckpoint", sync=True)
     def on_checkpoint_off(api):
         nonlocal checkpoint
@@ -364,6 +370,8 @@ def worker(profile, mode, tutorial=False):
     @emitter.on("onQuestTask", sync=True)
     def on_quest(api, text):
         nonlocal tutorial_seen, tutorial_quest_active, tutorial_task
+        if not normalize(text):
+            return
         set_screen("Задание", text)
         with lock:
             task = clean(text)
@@ -396,9 +404,20 @@ def worker(profile, mode, tutorial=False):
                 return "[скрыто]"
         return value
 
+    shop_trace_until = 0.0
+    shop_trace_ids = set()
+
     @emitter.on("onReceiveRPC", sync=True)
-    def on_unknown_rpc(api, rpc_id, payload):
-        if not tutorial or type(rpc_id) is not int or rpc_id in RPC_PARSERS:
+    def on_rpc(api, rpc_id, payload):
+        if not tutorial or type(rpc_id) is not int:
+            return
+        if time.monotonic() < shop_trace_until:
+            with lock:
+                # Only retain metadata, never arbitrary bytes from server messages.
+                if rpc_id not in shop_trace_ids and len(shop_trace_ids) < 12:
+                    shop_trace_ids.add(rpc_id)
+                    tutorial_trace.append(f"После покупки получен RPC {rpc_id}, {len(payload)} байт")
+        if rpc_id in RPC_PARSERS:
             return
         with lock:
             size = len(payload)
@@ -418,14 +437,18 @@ def worker(profile, mode, tutorial=False):
 
     @emitter.on("onSendJSON", key=InterfaceID.DIALOG_MENU, sync=True)
     def on_dialog_answer(api, interface_id, data):
-        nonlocal answered_dialog
+        nonlocal answered_dialog, shop_trace_until
         # PyRakBR caches the last dialog even after the response is sent.
         if tutorial and "r" in data:
             answered_dialog = (api.GetDialog() or {}).get("updated_at")
+            if driver.stage in (8, 18) and data.get("r") == 1:
+                with lock:
+                    shop_trace_ids.clear()
+                    shop_trace_until = time.monotonic() + 4
 
     @emitter.on("onReceiveJSON", sync=True)
     def on_ui(api, interface_id, data):
-        nonlocal tutorial_quest_active, tutorial_task
+        nonlocal tutorial_quest_active, tutorial_task, answered_dialog
         if interface_id == InterfaceID.AUTH or not isinstance(data, dict):
             return
         if tutorial and interface_id == InterfaceID.CINEMATIC:
@@ -437,7 +460,7 @@ def worker(profile, mode, tutorial=False):
                  InterfaceID.DIALOG_MENU: "Диалог", InterfaceID.SHOP_FOOD: "Меню еды",
                  InterfaceID.REWARD: "Награды"}
         with lock:
-            if tutorial and interface_id in (2, 3, 10, 13, 28, 31, 33, 39, 63, 65, 73, 87, 114, 127, 128):
+            if tutorial and interface_id in (2, 3, 10, 13, 28, 31, 33, 39, 63, 65, 73, 76, 87, 114, 127, 128):
                 tutorial_events.append(("ui", (interface_id, data)))
             if interface_id in (InterfaceID.QUEST_TASK, InterfaceID.CINEMATIC,
                                 InterfaceID.DIALOG_MENU, InterfaceID.NPC_DIALOG,
@@ -464,6 +487,8 @@ def worker(profile, mode, tutorial=False):
                     event["time"] = time.strftime("%H:%M:%S", time.gmtime())
                     interaction_events.append(event)
             if data.get("c") == 1 and data.get("o") != 1 and interface_id in names:
+                if interface_id == InterfaceID.DIALOG_MENU:
+                    answered_dialog = (api.GetDialog() or {}).get("updated_at")
                 if interface_id == InterfaceID.QUEST_TASK:
                     tutorial_quest_active = False
                     tutorial_task = None
@@ -563,7 +588,7 @@ def worker(profile, mode, tutorial=False):
 
     @emitter.on("disconnect", sync=True)
     def on_disconnect(api):
-        nonlocal answered_dialog
+        nonlocal answered_dialog, shop_trace_until
         nonlocal spawn_options, spawn_queued, server_position, network_failure, last_failure
         nonlocal tutorial_seen, tutorial_quest_active, tutorial_skip_attempted, tutorial_skip_error
         nonlocal tutorial_confirmation_attempted, tutorial_confirmation_sent
@@ -573,6 +598,8 @@ def worker(profile, mode, tutorial=False):
         with lock:
             world_seen = False
             answered_dialog = None
+            shop_trace_until = 0.0
+            shop_trace_ids.clear()
             frozen = checkpoint = inventory = character = control_result = players_view = None
             race_checkpoint = None
             map_icons.clear()
@@ -620,13 +647,23 @@ def worker(profile, mode, tutorial=False):
         with lock:
             pending = list(tutorial_events)
             tutorial_events.clear()
+        previous_stage = driver.stage
         for kind, args in pending:
             if kind == "reset":
                 driver.reset()
+            elif kind == "interior":
+                routes.interior_changed(*args)
             elif kind == "dialog":
                 driver.dialog(*args)
             else:
                 driver.ui(api, *args)
+        # A server can send the shop dialog just before the objective changes.
+        # Only reconsider the current, unanswered snapshot in that case.
+        if driver.stage != previous_stage and driver.stage in (8, 18) and "dialog" not in driver.pending:
+            current = api.GetDialog() or {}
+            if current.get("updated_at") != answered_dialog and current.get("dialog_title"):
+                driver.dialog(current.get("dialog_id"), current.get("dialog_style"), current["dialog_title"],
+                              current.get("dialog_info", ""), current.get("updated_at"))
 
     def execute_control(api, auth_state):
         nonlocal control_result, players_view
@@ -646,10 +683,19 @@ def worker(profile, mode, tutorial=False):
             action = job["action"]
             value = job.get("value")
             stopped_walk = False
+            if action in ("tutorial_pickup", "tutorial_interact"):
+                if not tutorial or driver.stage != value:
+                    raise ValueError("Этап обучения изменился")
+                dialog = api.GetDialog()
+                if frozen or npc_keys or (not slava_dialog_allows_interaction(dialog)
+                                          and dialog.get("updated_at") != answered_dialog):
+                    raise ValueError("Управление заблокировано или уже открыт диалог")
             if tutorial and action not in ("scheduled_chat", "players"):
                 stopped_walk = driver.control(api, action)
             if tutorial and action in ("tutorial_pause", "tutorial_resume"):
                 result = "Обучение приостановлено" if driver.paused else "Обучение продолжено"
+            elif tutorial and action in ("tutorial_pickup", "tutorial_interact"):
+                result = "Взаимодействие по заданию передано движку"
             elif action in ("chat", "scheduled_chat"):
                 if not isinstance(value, str) or not value.strip() or len(value.encode("utf-8")) > 240:
                     raise ValueError("Некорректный текст")
@@ -795,7 +841,7 @@ def worker(profile, mode, tutorial=False):
                 account["ip"], account["port"], account["nick"],
                 sync_scheduler=routes.scheduler(PlayerSyncScheduler) if tutorial else PlayerSyncScheduler(), fps=50,
                 proxy_address=proxy,
-                json_ui=JsonUIConfig(console_output=False),
+                json_ui=JsonUIConfig(console_output=False, auto_close_cinematic=not tutorial),
                 registration=RegistrationConfig(
                     enabled=True, auto_login=(mode == "existing"), password=account["password"]
                 ),

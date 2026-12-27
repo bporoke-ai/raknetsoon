@@ -4,11 +4,11 @@ Only the worker loop calls the driver. Network callbacks enqueue events, and
 the vehicle scheduler advances its own position independently of UI timers.
 """
 from dataclasses import dataclass
-import math
+import re
 import struct
 import time
 
-from tutorial import normalize, TutorialMovement
+from tutorial import INTERACT_STAGES, PICKUP_XY, SHOP_STAGES, TutorialMovement, normalize
 
 GOALS = (
     "Подойти к дяде Славе", "Перекусить в уличном киоске",
@@ -45,6 +45,9 @@ REPAIR_SHOP_STATUS = bytes.fromhex(
 
 
 NAMES = tuple(normalize(goal) for goal in GOALS)
+# These windows have a lifetime independent of the current objective.
+OVERLAYS = {"hint", "quest_reward", "cinematic", "cleanup", "level", "experience", "reward_ack"}
+SHOP_HINT = {8: 22, 18: 24}
 
 
 def stage_for(goal, previous):
@@ -59,14 +62,17 @@ def stage_for(goal, previous):
 
 
 def shop_choice(stage, title, info, style):
-    if stage not in (8, 18) or "магазин 24/7" not in normalize(title).replace("'", ""):
+    if stage not in SHOP_STAGES or "магазин 24/7" not in normalize(title).replace("'", ""):
         return None
     item = "2. Аптечка" if stage == 8 else "6. Ремонтный набор"
     rows = str(info).splitlines()
     if style == 5:
         rows = rows[1:]
+    # A single-column menu can append a price instead of using a second tab.
+    name = re.escape(normalize(item))
     choices = [i for i, row in enumerate(rows)
-               if normalize(row.split("\t")[0]) == normalize(item)]
+               if re.fullmatch(name + r"(?:\s*[-–—:]?\s*[($₽]?\d[\d .,]*[₽$)]*)?",
+                               normalize(row.split("\t")[0]))]
     if len(choices) == 1:
         return {"r": 1, "i": item, "l": choices[0]}
     return None
@@ -101,6 +107,8 @@ class SlavaTutorial:
         self.sent = set()
         self.block_movement = False
         self.shop_due = self.shop_count = 0
+        self.shop_check_due = None
+        self.shop_hint_seen = False
         self.final_notice = False
         self.reward_time = None
         self.last_action = ""
@@ -115,6 +123,8 @@ class SlavaTutorial:
             return "manual_stage"
         if not self.stage:
             return "waiting_quest"
+        if self.stage == 2 and "meal" in self.pending:
+            return "kiosk_menu_open"
         if self.pending:
             return "waiting_reply"
         if self.block_movement or (self.last_action and self.move.state == "waiting_checkpoint"):
@@ -126,9 +136,26 @@ class SlavaTutorial:
             self.pending[key] = Reply(self.clock() + delay, gui, data, label, dialog)
 
     def _close(self, gui):
+        if (gui == 10 and "dialog" in self.pending) or (gui == 3 and "meal" in self.pending):
+            self.block_movement = False
         self.pending = {key: job for key, job in self.pending.items() if job.gui != gui}
 
     def control(self, api, action):
+        if action in ("tutorial_pickup", "tutorial_interact"):
+            if self.paused or self.manual or self.complete or not api.session.connected:
+                raise ValueError("Автопрохождение неактивно")
+            if self.block_movement or api.getbotsyncstate() != "onfoot":
+                raise ValueError("Дождитесь завершения текущего действия")
+            if action == "tutorial_pickup":
+                if self.stage not in PICKUP_XY or not self.move.request_pickup(api, self.stage, self.clock()):
+                    raise ValueError("Рядом нет подходящего объекта или повтор запрошен слишком рано")
+                self.log("Повторно запрошен объект задания")
+            else:
+                if self.stage not in INTERACT_STAGES:
+                    raise ValueError("На этом этапе нет такого взаимодействия")
+                self.move.interact(api)
+                self.log("Запрошено взаимодействие по заданию")
+            return True
         if action == "tutorial_resume":
             if not (self.manual or self.paused):
                 return
@@ -148,7 +175,7 @@ class SlavaTutorial:
             self.pending.clear()
             self.log("Ручное управление до смены задания")
         stopped = self.move.stop(api)
-        self.routes.update(self.stage, active=False, call_done=self.call_done,
+        self.routes.update(self.stage or self.progress, active=False, call_done=self.call_done,
                            trip_accepted=self.trip_accepted, frozen=False)
         return stopped
 
@@ -174,26 +201,25 @@ class SlavaTutorial:
             return
         self.stage = stage
         self.move.stop(api)
-        self.move.reset_stage()
         if not goal:
-            # Hiding the quest HUD does not create a new quest. In particular
-            # do not buy a second item when the same task is displayed again.
-            self.pending.clear()
+            # Suspend stage-specific actions while the quest HUD is hidden.
+            # Keep their identity so a redisplay cannot repeat a purchase.
             return
         if stage and stage == self.progress:
-            self.move.mine_working = stage == 24 and "dialog" in self.sent
             self._initial_actions()
             return
-        self.sent.clear()
-        # A hint or completion banner can straddle two adjacent goals.
-        self.pending = {k: v for k, v in self.pending.items()
-                        if stage and k in ("hint", "quest_reward")}
+        self.move.reset_stage()
+        if stage:
+            self.sent.clear()
+        self.pending = {k: v for k, v in self.pending.items() if k in OVERLAYS}
         self.manual = self.block_movement = False
-        self.last_action = ""
+        self.shop_check_due = None
+        self.shop_hint_seen = False
         if not stage:
             if goal and not self.complete:
                 self.log("Неизвестное задание, жду ручного действия")
             return
+        self.last_action = ""
         self.progress = stage
         self.log(f"Этап {stage}/{len(GOALS)} — {GOALS[stage - 1]}")
         self.shop_count = 0
@@ -205,17 +231,20 @@ class SlavaTutorial:
         self._initial_actions()
 
     def dialog(self, dialog_id, style, title, info, updated):
-        if self.manual or not self.stage or self.complete:
+        if self.manual or self.complete:
             return
         previous = self.pending.get("dialog")
         self._close(10)
-        if dialog_id in (None, -1, 65535):
+        if not self.stage or dialog_id in (None, -1, 65535) or "dialog" in self.sent:
+            self.pending.pop("store_notice", None)
             return
         stage, title = self.stage, normalize(title)
         choice = shop_choice(stage, title, info, style)
-        delay = 0.8
+        delay = {16: 0.9, 25: 1.2, 29: 1.2, 30: 1.4}.get(stage, 0.8)
         if choice:
             delay = 1.42
+            if previous is None:
+                self.log(f"Получено меню 24/7, выбран товар «{choice['i']}»")
             if stage == 8:
                 self._plan("store_notice", 13, {"c": 13, "t": 1, "s": -1, "b": 1},
                            0.36, "Подтверждение уведомления магазина")
@@ -229,8 +258,10 @@ class SlavaTutorial:
         if choice:
             self.block_movement = True
             self._plan("dialog", 10, choice, delay, choice["i"] or title, (dialog_id, updated))
-            if previous and previous.data == choice and previous.dialog and previous.dialog[0] == dialog_id:
+            if previous and previous.data == choice:
                 self.pending["dialog"].due = previous.due
+        else:
+            self.pending.pop("store_notice", None)
 
     def _notification(self, data):
         stage = self.stage
@@ -239,7 +270,7 @@ class SlavaTutorial:
         if stage in (22, 29) and data.get("s") == 71 and data.get("t") == 5 and data.get("k") == "Да":
             self._plan("skip", 13, {"c": 13, "t": 0, "s": 71, "b": 0}, 1.1, "Пропуск поездки по предложению сервера")
             return
-        if stage == 30:
+        if self.progress == 30:
             if data.get("s") == 91:
                 self._plan("level", 13, {"c": 13, "t": 1, "s": 91, "b": button if button in (0, 1, 2) else 1},
                            7.1, "Уведомление об уровне")
@@ -248,15 +279,17 @@ class SlavaTutorial:
                 self.final_notice = True
                 self._experience()
                 return
-            if not self.complete and "20000" in message.replace(" ", ""):
+            if not self.complete and re.search(r"(?<!\d)20000(?!\d)", message.replace(" ", "")):
                 self.complete = True
                 self.reward_time = self.clock()
+                self.pending.pop("gift", None)
                 self.log("Сервер прислал уведомление о финальной награде")
         if stage >= 7 and button in (0, 1, 2) and not data.get("k"):
-            if stage in (8, 18, 19):
+            if stage in SHOP_STAGES or (stage == 19 and message == "цель изменена"):
                 button = 0
             delay = {8: 1.0, 18: 3.0, 19: 1.5}.get(stage, 0) if message == "цель изменена" else 0
-            self._plan(("notice", button, message[:64]), 13, {"c": 13, "t": 1, "s": -1, "b": button},
+            key = "reward_ack" if self.complete else ("notice", button, message[:64])
+            self._plan(key, 13, {"c": 13, "t": 1, "s": -1, "b": button},
                        delay, "Уведомление принято")
 
     def _experience(self):
@@ -276,7 +309,9 @@ class SlavaTutorial:
             return
         if stage in (1, 3, 29) and data.get("n") and "дядя слава" not in normalize(data["n"]):
             return
-        key = buttons[0].get("bk")
+        key = buttons[0].get("bk", 0)
+        if isinstance(key, str) and key.isascii() and key.isdigit() and len(key) <= 6:
+            key = int(key)
         if type(key) is not int or key < 0:
             return
         delay = {23: 1.2, 26: 2, 29: 1.7}.get(stage, 3)
@@ -290,10 +325,8 @@ class SlavaTutorial:
     def _reward(self, gui, data):
         if gui == 127:
             items = data.get("cdata")
-            if self.reward_time is not None and self.clock() - self.reward_time < 30:
-                self._plan("cleanup", 127, {"c": 1}, 1.4, "Закрытие экрана добычи")
-            elif isinstance(items, list) and all(any(isinstance(i, dict) and i.get("id") == n
-                                                    for i in items) for n in (1, 2, 3, 4)):
+            if isinstance(items, list) and all(any(isinstance(i, dict) and i.get("id") == n
+                                                  for i in items) for n in (1, 2, 3, 4)):
                 self.pending.pop("gift", None)
                 self._plan("packages", 127, {"cmd": 8, "pg": 1, "vn": [4, 2, 3, 1]}, 0.8, "Выбор подарка")
         elif gui == 128:
@@ -312,12 +345,16 @@ class SlavaTutorial:
         if not isinstance(data, dict):
             return
         if gui == 39:
-            if data.get("o") == 1 or data.get("c") == 1:
-                self.quest(api, data.get("mq", "") if data.get("o") == 1 else "")
+            if data.get("o") == 1 and normalize(data.get("mq")):
+                self.quest(api, data["mq"])
+            elif data.get("c") == 1:
+                self.quest(api, "")
             return
-        if self.manual or not self.stage:
+        if self.manual:
             return
         stage = self.stage
+        if gui == 127 and type(data.get("rub")) is int and data["rub"] >= 0:
+            self.log(f"Наличные — {data['rub']} ₽")
         if gui == 13 and data.get("not") == 1 and stage in (22, 29) and "skip" in self.sent:
             self.trip_accepted = True
             self.log("Сервер подтвердил пропуск поездки, жду автомобиль")
@@ -328,14 +365,36 @@ class SlavaTutorial:
                 if gui == 28 and stage == 12:
                     self._plan("style_exit", 28, {"t": 0}, 0.1, "Выход из стайлинг-центра")
             return
-        if gui == 31 and data.get("h") == "Задание выполнено":
+        if gui == 76:
+            self.sent.discard("cinematic")
+            self._plan("cinematic", 76, {"t": 1}, 2.2 if self.progress >= 29 else 0, "Пропуск катсцены")
+        elif gui == 31 and data.get("h") == "Задание выполнено":
+            self.log(f"Награда за задание — {str(data.get('m', ''))[:120]}")
+            self.sent.discard("quest_reward")
             self._plan("quest_reward", 31, {"c": 1}, 0.8, "Закрытие награды за задание")
-        elif gui == 13:
+        elif gui == 127 and self.reward_time is not None:
+            if self.clock() - self.reward_time < 30:
+                self._plan("cleanup", 127, {"c": 1}, 1.4, "Закрытие экрана добычи")
+        elif gui == 13 and (stage or self.progress == 30):
             self._notification(data)
+        elif gui == 87 and data.get("id") in (23, 21, 22, 24, 2, 3):
+            hint_id = data["id"]
+            if hint_id == SHOP_HINT.get(self.progress):
+                self.shop_hint_seen = True
+                self.shop_check_due = None
+            self.log(f"Получена подсказка {hint_id} на этапе {self.progress}")
+            self.sent.discard("hint")
+            self._plan("hint", 87, {"c": 1}, {22: 1.8, 24: 0.15, 3: 1.3}.get(hint_id, 0.8),
+                       "Закрытие подсказки")
+        elif not stage:
+            return
         elif gui == 63:
             self._npc(data)
-        elif gui == 3 and stage == 2 and data.get("m") == 100000:
+        elif gui == 3 and stage == 2 and data.get("m") in (100000, "100000"):
             self.block_movement = True
+            self.move.stop(api)
+            if "meal" not in self.sent and "meal" not in self.pending:
+                self.log("Ларёк открыл меню еды")
             self._plan("meal", 3, {"r": 8, "t": 1}, 1, "Покупка еды в киоске")
         elif gui == 10 and stage == 4 and "вызов транспорта" in normalize(data.get("c")):
             self.block_movement = True
@@ -356,14 +415,13 @@ class SlavaTutorial:
             self.pending.pop("open_inventory", None)
             if isinstance(data.get("it"), list) and 22 in data["it"]:
                 self._plan("medkit", 33, {"ga": 22, "os": 1, "s": 1, "t": 19}, 3, "Использование аптечки")
-        elif gui == 87 and data.get("id") in (23, 21, 22, 24, 2, 3):
-            self.sent.discard("hint")
-            self._plan("hint", 87, {"c": 1}, {22: 1.8, 24: 0.15, 3: 1.3}.get(data["id"], 0.8),
-                       "Закрытие подсказки")
         elif gui == 31 and stage == 24:
             if data.get("g") == 1 and data.get("p_max") in (50, 100):
+                if "dig_confirm" in self.sent:
+                    self.sent.difference_update(("dig", "dig_confirm"))
                 self._plan("dig", 31, {"t": 1}, 9.1, "Добыча руды")
             elif data.get("g") == 2:
+                self.pending.pop("dig", None)
                 self._plan("dig_confirm", 31, {"s": 1}, 0.8, "Подтверждение добычи")
         elif stage == 30:
             self._reward(gui, data)
@@ -380,6 +438,7 @@ class SlavaTutorial:
         if job.dialog is not None:
             current = api.GetDialog() or {}
             if (current.get("dialog_id"), current.get("updated_at")) != job.dialog:
+                self.block_movement = False
                 self.log("Диалог изменился, старый ответ отменён")
                 return
         if key == "open_inventory":
@@ -402,38 +461,64 @@ class SlavaTutorial:
             self._plan("package", 127, {"cmd": 4, "id": 4, "pg": 1}, 0.5, "Открытие пакета")
         if key == "level":
             self._experience()
+        if key == "dialog" and self.stage in SHOP_STAGES and not self.shop_hint_seen:
+            self.shop_check_due = self.clock() + 5.0
         if key == "dialog" and self.stage == 24:
             self.block_movement = False
             self.move.reset_stage()
             # The next checkpoint is the ore, not the changing room.
             self.move.mine_working = True
 
+    def _shop(self, api, now, frozen, dialog_open):
+        purchased = "dialog" in self.sent
+        pending = self.pending.get("dialog")
+        if pending and pending.dialog:
+            current = api.GetDialog() or {}
+            if (current.get("dialog_id"), current.get("updated_at")) != pending.dialog:
+                self._close(10)
+                self.pending.pop("store_notice", None)
+                self.log("Меню 24/7 изменилось, старый выбор отменён")
+        if self.shop_check_due is not None and now >= self.shop_check_due:
+            self.shop_check_due = None
+            self.log(f"За 5 с нет ответа магазина, жду подсказку {SHOP_HINT[self.stage]} или смену цели")
+        # A shop menu can freeze movement. Its own pickup sequence still has
+        # to finish, but never start one behind an unrelated dialog.
+        counter_open = "dialog" in self.pending
+        allow_pickup = not purchased and (counter_open or not (frozen or dialog_open))
+        near = self.move.shop_tick(api, self.stage, now, allow_pickup=allow_pickup)
+        if near and now >= self.shop_due:
+            self._interaction(api, SHOP_STATUS if self.stage == 8 else REPAIR_SHOP_STATUS)
+            self.shop_count += 1
+            if self.shop_count == 1:
+                self.log("Начата передача состояния магазина 24/7")
+            self.shop_due = now + 1.01
+        return near and self.move.pickups >= 5
+
     def tick(self, api, *, checkpoint=None, icons=None, labels=(), frozen=False, npc_open=False,
              dialog_open=False, active=True):
-        enabled = active and bool(self.stage) and not self.paused and not self.manual
+        enabled = active and api.session.connected and not self.paused and not self.manual
+        moving = enabled and bool(self.stage) and not self.complete
         route_stage = self.stage if self.goal else self.progress
-        self.routes.update(route_stage, active=enabled and not self.complete, call_done=self.call_done,
+        self.routes.update(route_stage, active=moving, call_done=self.call_done,
                            trip_accepted=self.trip_accepted, frozen=frozen)
-        if frozen or not enabled:
+        if frozen or not moving:
             self.move.stop(api)
-        if not enabled or not api.session.connected:
+        if not enabled:
             return
         now = self.clock()
+        shopping = self.stage in SHOP_STAGES
+        can_buy = not shopping or self._shop(api, now, frozen, dialog_open)
         for key, job in sorted(self.pending.items(), key=lambda item: item[1].due):
             if job.due > now:
                 break
+            if not self.stage and key not in OVERLAYS:
+                continue
+            if key == "dialog" and not can_buy:
+                continue
             if key == "engine" and api.getbotsyncstate() != "vehicle":
                 continue
             del self.pending[key]
             self._send(api, key, job)
             return
-        if self.complete:
-            return
-        if (self.stage in (8, 18) and now >= self.shop_due and self.shop_count < 30
-                and "dialog" not in self.sent and api.getbotsyncstate() == "onfoot"
-                and math.dist(api.getbotposition(), (1547.13, 414.24, 1001.04)) <= 2):
-            self._interaction(api, SHOP_STATUS if self.stage == 8 else REPAIR_SHOP_STATUS)
-            self.shop_count += 1
-            self.shop_due = now + 1.01
-        if not self.block_movement and not npc_open and not dialog_open:
+        if moving and not self.block_movement and not npc_open and not dialog_open:
             self.move.tick(api, self.stage, now, checkpoint, icons or {}, labels, frozen)

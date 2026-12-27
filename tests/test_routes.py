@@ -3,6 +3,8 @@
 import struct
 import sys
 import unittest
+import zipfile
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -10,6 +12,15 @@ from tutorial_routes import ROUTES, Route, TutorialRoutes, route_for
 
 
 class RouteFilesTest(unittest.TestCase):
+    def test_all_eight_paths_match_the_supplied_recordings(self):
+        root = Path(__file__).resolve().parents[1]
+        with zipfile.ZipFile(root / "sources" / "rip_dyadya_slava.zip") as original:
+            paths = [root / "routes" / f"tutorial_{name}_route.bin" for name in ROUTES.values()]
+            self.assertEqual({name for name in original.namelist() if name.endswith(".bin")},
+                             {f"scripts/{path.name}" for path in paths})
+            for path in paths:
+                self.assertEqual(path.read_bytes(), original.read(f"scripts/{path.name}"), path.name)
+
     def test_assets_and_starts(self):
         routes = TutorialRoutes(self.fail)
         self.assertEqual(routes.routes.keys(), ROUTES.keys())
@@ -36,6 +47,22 @@ class RouteFilesTest(unittest.TestCase):
         self.assertEqual(route_for(29, False), 28)
         self.assertEqual(route_for(29, True), 29)
         self.assertIsNone(route_for(30, True))
+
+    def test_onfoot_fallback_reaches_uncle_along_recorded_approach(self):
+        routes = TutorialRoutes(self.fail)
+        route = routes.routes[29]
+        point = routes.start_position(29)
+        end = route.motion(len(route.times) - 1)[1]
+        for _ in range(50):
+            target = routes.walk_to_uncle(point)
+            self.assertIsNotNone(target)
+            self.assertLessEqual(abs(point[2] - target[2]), 4)
+            if target == end:
+                break
+            self.assertNotEqual(point, target)
+            point = target
+        self.assertEqual(target, end)
+        self.assertIsNone(routes.walk_to_uncle((0, 0, 0)))
 
 
 class SchedulerTest(unittest.TestCase):
@@ -130,3 +157,133 @@ class SchedulerTest(unittest.TestCase):
         for _ in range(100):
             self.step(22, accepted=True)
         self.assertNotEqual(self.routes.start_position(22), self.player.get_position())
+
+    def test_styling_exit_releases_next_route(self):
+        self.player.update_position(*self.routes.start_position(12))
+        for _ in range(5000):
+            self.step(12)
+            if self.routes.arrived:
+                break
+        self.assertTrue(self.routes.arrived)
+        old = self.player.get_position()
+        self.player.interior = 1
+        self.step(12)
+        self.step(13)
+        self.assertEqual(self.player.get_position(), old)
+        self.player.interior = 0
+        self.routes.interior_changed(0)
+        self.step(13)
+        self.assertEqual(self.player.get_position(), self.routes.start_position(13))
+        self.player.update_position(*old)
+        self.step(13)
+        self.assertTrue(self.routes.blocked)
+        self.assertEqual(self.player.get_position(), old)
+
+    def test_fuel_exit_requires_nearby_position(self):
+        self.routes.completed.add(13)
+        self.step(15)
+        self.assertIsNone(self.routes.vehicle)
+        fuel = self.routes.routes[13]
+        self.player.update_position(*fuel.motion(len(fuel.times) - 1)[1])
+        self.step(15)
+        self.assertEqual(self.player.get_position(), self.routes.start_position(15))
+
+    def test_skip_confirmation_waits_for_transfer(self):
+        for stage, previous in ((22, 20), (29, 28)):
+            old = self.routes.start_position(previous)
+            self.player.update_position(*old)
+            self.step(stage)
+            self.now += 3
+            self.step(stage, accepted=True)
+            self.now += 2.4
+            self.step(stage, accepted=True)
+            self.assertEqual(self.player.get_position(), old)
+            self.now += .1
+            self.step(stage, accepted=True)
+            self.assertEqual(self.player.get_position(), self.routes.start_position(stage))
+
+    def test_lost_car_requires_continuous_onfoot_sync_near_transfer(self):
+        self.scheduler.session._sender.send = Mock()
+        self.player.set_onfoot()
+        start = self.routes.start_position(29)
+        self.player.update_position(*start)
+
+        def walk(seconds):
+            for _ in range(int(seconds * 10)):
+                self.now += .1
+                self.routes.update(29, active=True, trip_accepted=True, call_done=True, frozen=False)
+                self.scheduler.send_player_sync()
+
+        walk(1.5)
+        self.player.update_position(0, 0, 0)
+        walk(.2)
+        self.player.update_position(*start)
+        walk(1.5)
+        self.assertFalse(self.routes.lost_car)
+        self.player.set_vehicle_state(247)
+        self.step(29, accepted=True)
+        self.player.set_onfoot()
+        walk(1.5)
+        self.assertFalse(self.routes.lost_car)
+        walk(1)
+        self.assertTrue(self.routes.lost_car)
+        self.player.set_vehicle_state(247)
+        self.step(29, accepted=True)
+        self.assertTrue(self.routes.blocked)
+        self.step(30)
+        self.assertFalse(self.routes.lost_car)
+
+    def test_pause_preserves_frame_and_scaled_velocity(self):
+        self.player.update_position(*self.routes.start_position(7))
+        for _ in range(150):
+            self.step(7)
+        index = self.routes.index
+        rotation, point, velocity = self.routes.routes[7].motion(index)
+        self.assertEqual(struct.unpack_from("<7f", self.sent, 9), rotation + point)
+        for actual, expected in zip(struct.unpack_from("<3f", self.sent, 37), velocity):
+            self.assertAlmostEqual(actual, expected * 1.25)
+        self.step(7, active=False)
+        self.assertEqual(struct.unpack_from("<3f", self.sent, 37), (0, 0, 0))
+        self.now += 60
+        self.step(7)
+        self.assertEqual(self.routes.index, index)
+        self.now += 1
+        self.step(7)
+        self.assertEqual(self.routes.index, index + 2)
+
+    def test_recorded_steering_and_keys_do_not_leak_into_idle_frames(self):
+        route = self.routes.routes[7]
+        self.player.update_position(*route.motion(0)[1])
+        for _ in range(1000):
+            self.step(7)
+            # Compare actual packet bytes to the recording, independent of Route.controls().
+            offset = 6 + self.routes.index * 70 + 4
+            expected = route.data[offset + 3:offset + 9]
+            self.assertEqual(self.sent[3:9], expected)
+            if any(expected[:4]) and any(expected[4:]):
+                break
+        else:
+            self.fail("No moving frame with steering input")
+        self.assertEqual((self.player.lr, self.player.ud, self.player.keys), (0, 0, 0))
+        self.step(7, active=False)
+        self.assertEqual(self.sent[3:9], bytes(6))
+
+    def test_refuelling_transition_only_releases_the_arriving_car(self):
+        self.player.update_position(*self.routes.start_position(13))
+        for _ in range(5000):
+            self.step(13)
+            if self.routes.arrived:
+                break
+        self.assertTrue(self.routes.arrived_at(13))
+        self.step(14)
+        self.player.update_position(2252, -1785, 21)
+        self.step(15)
+        self.assertEqual(self.player.get_position(), self.routes.start_position(15))
+
+    def test_refuelling_never_starts_approach(self):
+        self.player.update_position(*self.routes.start_position(13))
+        self.step(14)
+        self.assertIsNone(self.routes.vehicle)
+        self.routes.completed.add(13)
+        self.step(14)
+        self.assertTrue(self.routes.arrived)

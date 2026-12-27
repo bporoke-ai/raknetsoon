@@ -14,9 +14,8 @@ ROUTES = {
 }
 SPEED = 1.25  # The source plays its recorded positions and velocities at this rate.
 HEADER = struct.Struct("<4sH")
-# Only read the timestamp, type, quaternion, position and velocity. Discard
-# recorded IDs, keys, health, weapons and all other session-specific fields.
-FRAME = struct.Struct("<fB8x10f17x")
+# Leave the vehicle ID, health, weapons and trailer fields to the live session.
+FRAME = struct.Struct("<fB2xhhH10f17x")
 
 
 class Route:
@@ -29,8 +28,8 @@ class Route:
             raise ValueError("BRTR length")
         times = []
         previous = None
-        for stamp, kind, *values in FRAME.iter_unpack(memoryview(self.data)[HEADER.size:]):
-            if (kind != 0x22 or not all(map(math.isfinite, (stamp, *values)))
+        for stamp, kind, lr, ud, keys, *values in FRAME.iter_unpack(memoryview(self.data)[HEADER.size:]):
+            if (kind != 0x22 or keys & ~(8 | 32 | 128) or not all(map(math.isfinite, (stamp, *values)))
                     or (stamp <= times[-1] if times else stamp != 0)
                     or not 0.99 <= math.hypot(*values[:4]) <= 1.01):
                 raise ValueError("BRTR frame")
@@ -43,7 +42,10 @@ class Route:
 
     def motion(self, index):
         values = FRAME.unpack_from(self.data, HEADER.size + index * FRAME.size)
-        return values[2:6], values[6:9], values[9:12]
+        return values[5:9], values[9:12], values[12:15]
+
+    def controls(self, index):
+        return FRAME.unpack_from(self.data, HEADER.size + index * FRAME.size)[2:5]
 
 
 def route_for(stage, trip_accepted):
@@ -76,6 +78,23 @@ class TutorialRoutes:
         route = self.routes.get(stage)
         return route.motion(0)[1] if route else None
 
+    def walk_to_uncle(self, position):
+        """Use short sections of the recorded approach if the car was lost."""
+        route = self.routes.get(29)
+        if not route:
+            return None
+        indices = range(len(route.times))
+        closest = min(indices, key=lambda i: math.dist(position, route.motion(i)[1]))
+        target = None
+        for i in indices[closest:]:
+            point = route.motion(i)[1]
+            if math.dist(position, point) > 35 or abs(position[2] - point[2]) > 4:
+                break
+            target = point
+            if math.dist(position, point) >= 15:
+                break
+        return target
+
     @property
     def arrived(self):
         with self.lock:
@@ -88,6 +107,8 @@ class TutorialRoutes:
     def reset(self):
         with self.lock:
             self.completed = set()
+            self.styling_inside = self.styling_exited = False
+            self.refuel_vehicle = None
             self.enabled = self.call_done = False
             self.last_velocity = None
             self.updated = 0.0
@@ -100,22 +121,68 @@ class TutorialRoutes:
         self.last_tick = None
         self.index = 0
         self.waiting = self.blocked = False
+        self.transfer_due = None
+        self.lost_since = None
+        self._lost_car = False
+
+    @property
+    def lost_car(self):
+        with self.lock:
+            return self._lost_car
+
+    def interior_changed(self, interior_id):
+        with self.lock:
+            self._observe_interior(interior_id)
+
+    def _observe_interior(self, interior_id):
+        if self.section == 12 and 12 in self.completed and interior_id == 1:
+            self.styling_inside = True
+            self.styling_exited = False
+        elif self.styling_inside and interior_id == 0:
+            self.styling_inside = False
+            self.styling_exited = True
+
+    def _on_foot(self, player):
+        with self.lock:
+            self.last_tick = None
+            self._observe_interior(player.interior)
+            if self.section != 29 or self._lost_car or 29 in self.completed:
+                return
+            now = self.clock()
+            x, y, z = player.get_position()
+            if (not self.enabled or player.frozen or now - self.updated > 1
+                    or not (15 < z < 60 and math.hypot(x - 2768.04, y + 1994.95) < 35)):
+                self.lost_since = None
+            elif self.lost_since is None:
+                self.lost_since = now
+            elif now - self.lost_since >= 2:
+                self._lost_car = self.blocked = True
+                return "После пропуска поездки машина потеряна, иду к дяде Славе"
 
     def update(self, stage, *, active, call_done, trip_accepted, frozen):
         """Called by the worker. Only the scheduler thread changes the player."""
         section = route_for(stage, trip_accepted)
         with self.lock:
+            # Stage 14 is the refuelling stop. Retain the arrival flag,
+            # but never start or continue the approach during refuelling.
+            if stage == 14 and 13 not in self.completed:
+                section = None
             if section != self.section:
                 self._select(section)
             self.updated = self.clock()
+            if section in (22, 29) and self.transfer_due is None:
+                self.transfer_due = self.updated + 2.5
             self.enabled = active and not frozen
             self.call_done = call_done
             if not self.enabled:
+                self.lost_since = None
                 self.last_tick = None
 
     def _advance(self, player, stream):
         with self.lock:
             now = self.clock()
+            self.lost_since = None
+            self._observe_interior(player.interior)
             # Clear only our own previous velocity, never a server correction
             # or a movement set by another controller.
             if self.last_velocity == (player.vehicle_id, player.get_velocity()):
@@ -123,31 +190,38 @@ class TutorialRoutes:
             self.last_velocity = None
             route = self.routes.get(self.section)
             if (not route or not self.enabled or self.blocked or self.section in self.completed
-                    or now - self.updated > 1 or player.frozen or player.has_position_target()
+                    or now - self.updated > 1 or player.frozen or player.interior or player.has_position_target()
                     or player.sync_state != "vehicle" or player.seat_id != 0
                     or not 0 < player.vehicle_id < 65535):
                 self.last_tick = None
-                return False, None
+                return None, None
 
             if self.vehicle is not None and player.vehicle_id != self.vehicle:
                 self.blocked = True
-                return False, f"Маршрут {self.section} остановлен. Сменился автомобиль"
+                return None, f"Маршрут {self.section} остановлен. Сменился автомобиль"
             car = stream.get_vehicle(player.vehicle_id)
             if car is None:
                 self.last_tick = None
-                return False, None
+                return None, None
 
-            # Trip skips and interior transitions can change the position.
-            # Wait for the server to move the car before starting the new path.
-            if not math.dist(player.get_position(), route.motion(self.index)[1]) <= 5:
+            # Native coordinates can lag behind a confirmed transition. Only
+            # allow a stale position on the first frame of the new route.
+            distance = math.dist(player.get_position(), route.motion(self.index)[1])
+            transition = (
+                (self.section == 13 and self.styling_exited)
+                or (self.section == 15 and player.vehicle_id == self.refuel_vehicle)
+                or (self.transfer_due is not None and now >= self.transfer_due)
+            )
+            allow_stale = self.vehicle is None and transition
+            if not math.isfinite(distance) or (distance > 5 and not allow_stale):
                 self.last_tick = None
                 if self.vehicle is not None:
                     self.blocked = True
-                    return False, f"Маршрут {self.section} остановлен. Изменились координаты"
+                    return None, f"Маршрут {self.section} остановлен. Изменились координаты"
                 if not self.waiting:
                     self.waiting = True
-                    return False, f"Маршрут {self.section} ждёт автомобиль в пределах 5 м от старта"
-                return False, None
+                    return None, f"Маршрут {self.section} ждёт автомобиль в пределах 5 м от старта"
+                return None, None
 
             note = None
             if self.vehicle is None:
@@ -172,22 +246,41 @@ class TutorialRoutes:
             car.update_position(*point)
             if self.index == len(route.times) - 1:
                 self.completed.add(self.section)
-                return False, f"Маршрут {self.section} завершён"
+                if self.section == 13:
+                    self.refuel_vehicle = player.vehicle_id
+                return None, f"Маршрут {self.section} завершён"
             if self.index == limit:
-                return False, note
+                return None, note
             player.update_vehicle_velocity(*(v * SPEED for v in velocity))
             self.last_velocity = (self.vehicle, player.get_velocity())
-            return True, note
+            return route.controls(self.index), note
 
     def scheduler(self, scheduler_class):
         routes = self
 
         class RouteScheduler(scheduler_class):
-            def send_vehicle_sync(self):
-                driving, note = routes._advance(self.session.players.bot, self.session.stream)
+            def send_player_sync(self):
+                super().send_player_sync()
+                note = routes._on_foot(self.session.players.bot)
                 if note:
                     routes.log(note)
-                self.rate_vehicle_min = self.rate_vehicle_max = 0.025 if driving else self.rate_player_min
-                super().send_vehicle_sync()
+
+            def send_vehicle_sync(self):
+                player = self.session.players.bot
+                controls, note = routes._advance(player, self.session.stream)
+                if note:
+                    routes.log(note)
+                self.rate_vehicle_min = self.rate_vehicle_max = 0.025 if controls else self.rate_player_min
+                if controls is None:
+                    return super().send_vehicle_sync()
+                # Apply recorded inputs only while serializing this moving frame.
+                # A pause, exit or another controller must never inherit them.
+                previous = player.lr, player.ud, player.keys
+                player.lr, player.ud, player.keys = controls
+                try:
+                    super().send_vehicle_sync()
+                finally:
+                    if (player.lr, player.ud, player.keys) == controls:
+                        player.lr, player.ud, player.keys = previous
 
         return RouteScheduler()

@@ -119,6 +119,55 @@ class TutorialTests(unittest.TestCase):
         self.tick()
         self.api.SendPickup.assert_called_once_with(77)
 
+    def test_kiosk_with_delayed_stream_and_no_menu_has_bounded_retries(self):
+        self.goal(2)
+        point = (2744.19, -2429.08, 21)
+        self.api.getbotposition.return_value = (2741, -2429, 21)
+        self.tick(checkpoint=(2750, -2413, 21, 1))  # Previous task's marker
+        self.assertEqual(self.api.MoveToCoord.call_args.args, point)
+        self.api.getbotposition.return_value = point
+        self.tick()
+        self.api.SendPickup.assert_not_called()
+        self.api.getallpickups.return_value = {10: {"x": point[0], "y": point[1], "z": 21}}
+        for _ in range(32):
+            self.tick(.5)
+        self.assertEqual(self.api.SendPickup.call_count, 3)
+        self.interact.assert_called_once_with(self.api)
+        self.assertEqual(self.driver.state, "kiosk_pickup_failed")
+        self.assertEqual(self.replies, [])
+        self.driver.control(self.api, "tutorial_pickup")
+        self.assertEqual(self.api.SendPickup.call_count, 4)
+        self.assertFalse(self.driver.manual)
+        self.send(3, o=1, m="100000")
+        self.assertEqual(self.driver.state, "kiosk_menu_open")
+        self.tick()
+        self.send(3, o=1, m=100000)
+        self.tick(10)
+        self.assertEqual(self.api.SendPickup.call_count, 4)
+        self.assertEqual(self.replies, [(3, {"r": 8, "t": 1})])
+
+    def test_kiosk_ignores_distant_objects_and_respects_pause_and_menu_close(self):
+        self.goal(2)
+        self.api.getbotposition.return_value = (2744.19, -2429.08, 21)
+        self.api.getallpickups.return_value = {99: {"x": 2747.95, "y": -2424.09, "z": 21}}
+        self.tick()
+        self.driver.control(self.api, "tutorial_pause")
+        self.tick(10)
+        self.api.SendPickup.assert_not_called()
+        self.interact.assert_not_called()
+        with self.assertRaises(ValueError):
+            self.driver.control(self.api, "tutorial_interact")
+        self.driver.control(self.api, "tutorial_resume")
+        self.send(3, o=1, m=100000)
+        self.send(3, c=1)
+        self.tick(2)
+        self.assertFalse(self.driver.block_movement)
+        self.assertEqual(self.replies, [])
+        self.goal(3)
+        self.send(3, o=1, m=100000)
+        self.tick(5)
+        self.assertEqual(self.replies, [])
+
     def test_freeze_stops_own_walk_and_unfreeze_allows_retry(self):
         self.goal(4)
         checkpoint = (5, 0, 0, 1)
@@ -147,17 +196,25 @@ class TutorialTests(unittest.TestCase):
 
     def test_shopping_rechecks_dialog_and_uses_actual_row(self):
         self.goal(8)
+        self.api.getbotposition.return_value = (1547.13, 414.24, 1001.04)
+        self.api.getallpickups.return_value = {12: dict(x=1547.13, y=414.24, z=1001.04)}
+        self.tick(0)
+        for _ in range(5):
+            self.tick(0.31)
+        self.assertEqual(self.api.SendPickup.call_count, 5)
         text = "Товар\tЦена\nВода\t100\nЕда\t200\n{FF0123}2. Аптечка\t300"
         self.driver.dialog(88, 5, "Магазин 24/7", text, 1)
         self.api.GetDialog.return_value = {"dialog_id": 88, "updated_at": 2}
         self.tick(1)
         self.tick(2)
-        self.assertFalse([v for gui, v in self.replies if gui == 10])
+        self.assertEqual(self.replies, [])  # No notice or purchase for a stale snapshot.
         self.driver.dialog(88, 5, "Магазин 24/7", text, 2)
+        self.tick(.4)
+        self.assertEqual(self.replies, [(13, {"c": 13, "t": 1, "s": -1, "b": 1})])
+        self.tick(1.1)
+        self.assertIn((10, {"r": 1, "i": "2. Аптечка", "l": 2}), self.replies)
         self.send(87, o=1, id=22)
         self.tick(2)
-        self.tick()
-        self.assertIn((10, {"r": 1, "i": "2. Аптечка", "l": 2}), self.replies)
         self.assertIn((87, {"c": 1}), self.replies)
         self.assertIsNone(shop_choice(8, "Банк", text, 5))
         self.assertIsNone(shop_choice(18, "Магазин 24/7", text, 5))
@@ -189,6 +246,51 @@ class TutorialTests(unittest.TestCase):
         self.tick(2)
         self.assertTrue(self.driver.call_done)
         self.assertEqual([gui for gui, _ in self.replies], [13, 65, 114])
+
+    def test_shop_requires_five_at_counter_and_restarts_after_stepping_away(self):
+        self.goal(18)
+        point = (1547.13, 414.24, 1001.04)
+        self.api.getallpickups.return_value = {20: {"x": point[0], "y": point[1], "z": point[2]}}
+        self.api.getbotposition.return_value = (*point[:2], 21)
+        self.tick()
+        self.api.SendPickup.assert_not_called()
+        self.api.getbotposition.return_value = point
+        self.tick()
+        self.tick(.05)
+        self.api.SendPickup.assert_not_called()
+        self.tick(.15)
+        self.api.GetDialog.return_value = {"dialog_id": 88, "updated_at": 2}
+        self.driver.dialog(88, 2, "Магазин 24/7", "Вода\n6. Ремонтный набор - 500 ₽", 2)
+        self.tick(2, dialog_open=True)
+        self.assertEqual(self.driver.move.pickups, 2)
+        self.assertFalse(self.replies)
+        self.api.getbotposition.return_value = (1544, 416, 1001)
+        self.tick()
+        self.assertEqual(self.driver.move.pickups, 0)
+        self.api.getbotposition.return_value = point
+        self.tick()
+        for _ in range(4):
+            self.tick(.31, frozen=True, dialog_open=True)
+            self.assertFalse(self.replies)
+        self.tick(.31, frozen=True, dialog_open=True)
+        self.assertEqual(self.replies, [(10, {"r": 1, "i": "6. Ремонтный набор", "l": 1})])
+        before = self.driver.shop_count
+        self.tick(5.1)
+        self.assertGreater(self.driver.shop_count, before)
+        self.assertEqual(self.driver.move.pickups, 5)
+        self.assertTrue(any("подсказку 24" in msg for msg in self.log))
+        self.assertEqual(len(self.replies), 1)
+
+    def test_closing_or_replacing_shop_menu_releases_movement(self):
+        self.goal(8)
+        self.driver.dialog(5, 2, "Магазин 24/7", "2. Аптечка", 1)
+        self.assertTrue(self.driver.block_movement)
+        self.driver.dialog(7, 0, "Другое меню", "", 2)
+        self.assertFalse(self.driver.block_movement)
+        self.tick(4)
+        self.assertFalse(self.replies)
+        self.assertIsNone(shop_choice(8, "Магазин 24/7", "2. Аптечка\n2. Аптечка", 2))
+        self.assertIsNone(shop_choice(18, "Магазин 24/7", "6. Ремонтный набор премиум", 2))
 
     def test_medkit_requires_personal_inventory_and_item(self):
         self.goal(9)
@@ -263,6 +365,45 @@ class TutorialTests(unittest.TestCase):
         self.assertFalse(self.driver.complete)
         self.send(13, o=1, i="Вы получили 20 000 ₽")
         self.assertEqual(self.driver.state, "completed")
+
+    def test_hiding_task_allows_hint_and_completion_windows_but_no_purchase(self):
+        self.goal(2)
+        self.send(3, o=1, m=100000)
+        self.send(87, o=1, id=23)
+        self.send(39, c=1)
+        self.tick(2)
+        self.assertEqual(self.replies, [(87, {"c": 1})])
+        self.goal(3)
+        self.tick(5)
+        self.assertEqual(len(self.replies), 1)
+        self.goal(30)
+        self.send(13, o=1, i="Начислено 120000")
+        self.assertFalse(self.driver.complete)
+        self.send(13, o=1, i="Вы получили 20 000 ₽")
+        self.send(31, o=1, h="Задание выполнено", m="Награда")
+        self.send(39, o=1, mq="Новое задание")
+        self.send(127, o=1, rub=20000)
+        self.tick(1)
+        self.tick(1)
+        self.assertEqual(self.replies[1:], [(31, {"c": 1}), (127, {"c": 1})])
+        self.assertTrue(self.driver.complete)
+        self.api.session._sender.send.assert_not_called()
+
+    def test_final_cinematic_delay_and_repeated_mining(self):
+        self.goal(24)
+        for _ in range(2):
+            self.send(31, o=1, g=1, p_max=100)
+            self.tick(9.2)
+            self.send(31, o=1, g=2)
+            self.tick()
+        self.assertEqual(self.replies, [(31, {"t": 1}), (31, {"s": 1})] * 2)
+        self.goal(28)
+        self.goal(29)
+        self.send(76, o=1)
+        self.tick(2.1)
+        self.assertEqual(len(self.replies), 4)
+        self.tick(.2)
+        self.assertEqual(self.replies[-1], (76, {"t": 1}))
 
     def test_status_pause_and_resume_controls(self):
         entry = dict(tutorial_enabled=True, process=SimpleNamespace(poll=lambda: None))

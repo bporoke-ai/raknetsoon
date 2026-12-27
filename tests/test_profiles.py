@@ -57,6 +57,34 @@ class ProfileTests(unittest.IsolatedAsyncioTestCase):
         if "launch_task" in self.context.bot_data:
             await self.context.bot_data["launch_task"]
 
+    def test_build_telegram_application_with_environment_proxy(self):
+        # Build the real HTTP clients but never start polling or open a socket.
+        with (patch.dict(os.environ, {"BOT_TOKEN": "123:offline",
+                                      "ALL_PROXY": "socks5://127.0.0.1:1080"}, clear=False),
+              patch.object(main.Application, "run_polling", autospec=True) as polling):
+            main.main()
+            polling.assert_called_once()
+
+    async def test_kiosk_button_only_queues_for_the_displayed_stage(self):
+        status = self.servers.with_name("status.json")
+        status.write_text(json.dumps({"state": "submitted", "tutorial_stage": 2}))
+        entry = {"process": SimpleNamespace(poll=lambda: None), "status": status, "tutorial_enabled": True}
+        self.context.bot_data.update(batch="abc", bots={1: entry})
+        keyboard = main.bot_keyboard(self.context, 1, entry)
+        buttons = {b.text: b.callback_data for row in keyboard.inline_keyboard for b in row}
+        query = self.update.callback_query = SimpleNamespace(
+            data=buttons["Повторить у ларька"], message=SimpleNamespace(),
+            answer=AsyncMock(), edit_message_text=AsyncMock())
+        await main.button_callback(self.update, self.context)
+        request = status.with_name("control_request.json")
+        job = json.loads(request.read_text())
+        self.assertEqual((job["action"], job["value"]), ("tutorial_pickup", 2))
+        request.unlink()
+        status.write_text(json.dumps({"state": "submitted", "tutorial_stage": 4}))
+        await main.button_callback(self.update, self.context)
+        self.assertFalse(request.exists())
+        self.assertIn("изменилось", query.edit_message_text.call_args.args[0])
+
     def test_servers_utf8_comments_whitespace_and_duplicates(self):
         self.assertEqual(game_servers.read_servers(self.servers), [])
         self.servers.write_text("\ufeff# тест\n\n1.1.1.1:1\n1.1.1.1 1 # повтор\n8.8.8.8 : 65535\n")

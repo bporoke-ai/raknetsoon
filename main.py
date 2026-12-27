@@ -16,6 +16,7 @@ from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 import rakbot
+from tutorial import INTERACT_STAGES, PICKUP_XY
 from game_servers import game_port, public_ipv4, tutorial_servers
 from resources import MIB, memory_budget, launch_headroom
 from proxy_check import local_test, configured_test
@@ -755,6 +756,15 @@ def bot_keyboard(context, number, entry):
                 rows.append([("▶ Продолжить обучение", f"b:{prefix}:tutorial_resume")])
             else:
                 rows.append([("⏸ Пауза обучения", f"b:{prefix}:tutorial_pause")])
+                stage = details.get("tutorial_stage")
+                actions = []
+                if stage in PICKUP_XY:
+                    actions.append(("Повторить у ларька" if stage == 2 else "Объект задания",
+                                    f"b:{prefix}:tutorial_pickup:{stage}"))
+                if stage in INTERACT_STAGES:
+                    actions.append(("Взаимодействие", f"b:{prefix}:tutorial_interact:{stage}"))
+                if actions:
+                    rows.append(actions)
         active = context.bot_data.get("message_bot") == number and message_running(context.bot_data)
         rows.append([(("⏹ Стоп автотекста" if active else "▶ Автотекст"), f"b:{prefix}:autotext")])
         rows.append([("⏹ Остановить", f"b:{prefix}:stop")])
@@ -815,7 +825,7 @@ def tutorial_summary(details, enabled):
         "npc_answered": "💬 Ответ NPC отправлен",
         "kiosk_pickup_requested": "⏳ Взаимодействие с киоском; ждём меню еды",
         "kiosk_pickup_failed": "⚠️ Ошибка взаимодействия с киоском",
-        "kiosk_menu_open": "🍔 Получено меню еды; требуется выбор",
+        "kiosk_menu_open": "🍔 Ларёк открыт, выбираю еду",
         "walk_failed": "⚠️ Ошибка запуска движения",
         "manual_stage": "✋ Требуется ручное действие",
         "skip_attempted": "⏳ Запрошен пропуск обучения",
@@ -1283,6 +1293,13 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 await show_screen(update, "Обучение недоступно.", reply_markup=menu())
                 return
             await queue_control(update, context, entry, parts[2], parts[3])
+        elif parts[3] in ("tutorial_pickup", "tutorial_interact") and len(parts) == 5:
+            entry = selected_bot(context, context.args)
+            stage = read_status(entry).get("tutorial_stage") if entry and entry.get("tutorial_enabled") else None
+            if not stage or str(stage) != parts[4]:
+                await show_screen(update, "Задание изменилось. Обновите статус бота.", reply_markup=menu())
+                return
+            await queue_control(update, context, entry, parts[2], parts[3], value=stage)
         elif parts[3] == "tutorial" and len(parts) == 4:
             entry = selected_bot(context, context.args)
             if entry is None:
