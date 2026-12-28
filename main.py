@@ -107,11 +107,13 @@ def batch_summary(data):
     active = [entry for entry in entries.values() if entry["process"].poll() is None]
     snapshots = [read_state_info(entry) for entry in active]
     states = [item.get("state", "connecting") for item in snapshots]
-    connected = sum(state in ("idle", "registering", "logging_in", "authenticated", "submitted") for state in states)
+    connected = sum(state in ("server_queue", "idle", "registering", "logging_in", "authenticated", "submitted")
+                    for state in states)
     in_world = sum(world_evidence(item) for item in snapshots)
     return (
         f"Запущено процессов: {len(active)}/{total}\n"
         f"Соединение установлено: {connected}\n"
+        f"Ждут в игровой очереди: {states.count('server_queue')}\n"
         f"🟢 В игре (получены игровые данные): {in_world}\n"
         f"Вход подтверждён протоколом: {states.count('authenticated')}\n"
         f"Регистрация отправлена, ждём игровые данные: {sum(item.get('state') == 'submitted' and not world_evidence(item) for item in snapshots)}\n"
@@ -692,10 +694,21 @@ async def run_batch(shared, accounts, mode, progress, proxy=None, tutorial=False
                 entry = {"process": process, "status": status, "nick": nick,
                          "endpoint": f"{ip}:{port}", "proxy": bool(proxy), "tutorial_enabled": tutorial}
                 entries[number] = entry
-                deadline = asyncio.get_running_loop().time() + 60
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + 60
                 while not shared["stop_launch"] and process.poll() is None:
+                    snapshot = read_state_info(entry)
+                    state = snapshot.get("state", "connecting")
+                    if state == "server_queue":
+                        deadline = None
+                        position = snapshot.get("server_queue_position")
+                        label = f", позиция {position}" if type(position) is int and position > 0 else ""
+                        await publish(header + f"\nОчередь игрового сервера{label}")
+                        await asyncio.sleep(1)
+                        continue
+                    if deadline is None:
+                        deadline = loop.time() + 60
                     await publish(header)
-                    state = read_state(entry)
                     if state in ("authenticated", "submitted"):
                         break
                     if state in ("timeout", "closed", "error", "registration_required", "nickname_taken",
@@ -703,7 +716,7 @@ async def run_batch(shared, accounts, mode, progress, proxy=None, tutorial=False
                                  "connection_rejected", "transport_error", "server_timeout"):
                         await stop_process(entry)
                         break
-                    if asyncio.get_running_loop().time() >= deadline:
+                    if loop.time() >= deadline:
                         entry["launch_timeout"] = True
                         await stop_process(entry)
                         break
@@ -892,6 +905,7 @@ def format_status(number, entry):
     in_world = alive and world_evidence(details)
     labels = {
         "connecting": "Устанавливается соединение",
+        "server_queue": "Ожидается окно авторизации",
         "idle": "Ожидается авторизация",
         "registering": "Регистрация персонажа",
         "logging_in": "Авторизация",
@@ -916,6 +930,8 @@ def format_status(number, entry):
         heading = "🟢 В игре — получены координаты и игровые задания"
     elif state == "authenticated":
         heading = "🟢 Авторизован — ожидаются игровые данные"
+    elif state == "server_queue":
+        heading = "🟡 Ожидание в очереди сервера"
     elif state in ("idle", "registering", "logging_in", "submitted"):
         heading = "🟡 Соединение установлено — ожидание игровых данных"
     elif state in ("connecting",):
@@ -928,6 +944,9 @@ def format_status(number, entry):
              "Авторизация: " + labels.get(state, "Неизвестное состояние")]
     if state == "submitted" and in_world:
         lines[-1] += " (игровые данные уже получены)"
+    position = details.get("server_queue_position")
+    if state == "server_queue" and type(position) is int and position > 0:
+        lines.append(f"Позиция в очереди сервера: {position}")
     if details.get("spawn_queued") and not in_world:
         lines.append("Запрос спавна передан движку")
     if details.get("spawn_options") is not None:
@@ -980,10 +999,6 @@ def read_state_info(entry):
         return state
     entry["state_cache"] = (stamp, state)
     return state
-
-
-def read_state(entry):
-    return read_state_info(entry).get("state", "connecting")
 
 
 def read_status(entry):

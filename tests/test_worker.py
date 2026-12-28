@@ -26,7 +26,8 @@ from samp.session import SampSession
 
 
 class WorkerTests(unittest.TestCase):
-    def run_worker(self, scenario, duration, step=1, *, mode="auto", resume_stage=None):
+    def run_worker(self, scenario, duration, step=1, *, mode="auto", resume_stage=None,
+                   tutorial=True, queued=False):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         profile = Path(temp.name) / "account.json"
@@ -62,9 +63,14 @@ class WorkerTests(unittest.TestCase):
             session.protocol.send_with_header = outgoing
             session.connected = True
             session.registration.clock = clock.monotonic
-            if mode == "auto":
+            if mode == "auto" and not queued:
                 session.registration.state = "submitted"
             scenario(0, ui, rpc, packets(), session)
+            if queued:
+                # The worker must publish the position before connect() returns.
+                self.assertEqual(json.loads(state.read_text()), {
+                    "state": "server_queue", "in_world": False, "server_queue_position": 22,
+                })
             return True
 
         def advance(_delay):
@@ -97,7 +103,7 @@ class WorkerTests(unittest.TestCase):
             patch.object(rakbot, "time", clock),
             patch.object(rakbot, "SlavaTutorial", driver),
         ):
-            result = rakbot.worker(profile, mode, tutorial=True)
+            result = rakbot.worker(profile, mode, tutorial=tutorial)
 
         final = json.loads(status.read_text())
         self.assertEqual(result, 0, final["failure"])
@@ -106,6 +112,35 @@ class WorkerTests(unittest.TestCase):
         for raw, summary in [*snapshots.values(), (status.read_text(), state.read_text())]:
             self.assertNotIn(password, raw + summary)
         return final, snapshots, packets()
+
+    def test_waits_for_auth_after_a_long_server_queue_in_every_mode(self):
+        for mode, tutorial in (("auto", False), ("existing", False), ("auto", True), ("existing", True)):
+            with self.subTest(mode=mode, tutorial=tutorial):
+                login = mode == "existing"
+                code = RPC.SERVER_QUEUE_POSITION
+
+                def scenario(now, ui, rpc, packets, session):
+                    if now == 0:
+                        rpc(code, struct.pack("<I", 22))
+                    elif now == 3:
+                        rpc(code, struct.pack("<I", 18))
+                    elif now == 68:
+                        self.assertEqual(packets, [])
+                        rpc(code, struct.pack("<I", 0))
+                    elif now == 70:
+                        self.assertEqual(packets, [])
+                        ui(38, o=1, r=int(login))
+                    elif now == 72:
+                        ui(38, t=0)
+
+                _, snapshots, packets = self.run_worker(
+                    scenario, 73, mode=mode, tutorial=tutorial, queued=True,
+                )
+                self.assertEqual(json.loads(snapshots[67][1])["server_queue_position"], 18)
+                self.assertEqual(json.loads(snapshots[68][1])["state"], "idle")
+                self.assertEqual(json.loads(snapshots[71][1])["state"], "logging_in" if login else "registering")
+                expected = {"t": 6, "s": "777777", "r": 0} if login else {"t": 1, "s": "", "p": "777777"}
+                self.assertEqual(packets[0], build_json_packet(38, expected))
 
     def test_existing_account_waits_for_current_goal_then_resumes_after_mine(self):
         def scenario(now, ui, rpc, packets, session):

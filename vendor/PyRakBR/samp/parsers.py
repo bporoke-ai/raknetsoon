@@ -14,6 +14,13 @@ from .constants import (
 class RPCParser:
 
     @staticmethod
+    def server_queue_position(bs: BitStream) -> dict | None:
+        if bs.remaining_bits != 32:
+            return None
+        position = bs.read_uint32()
+        return {"position": position} if position < 2**31 else None
+
+    @staticmethod
     def server_quit(bs: BitStream) -> dict | None:
 
         player_id = bs.read_uint16()
@@ -1041,6 +1048,7 @@ RPC_PARSERS = {
 RPC_PARSERS[RPCConstants.SCR_GIVE_PLAYER_MONEY] = ("give_player_money", RPCParser.give_player_money)
 RPC_PARSERS[319] = ("connection_rejected", RPCParser.connection_rejected)
 RPC_PARSERS[RPCConstants.INIT_GAME] = ("init_game", RPCParser.init_game)
+RPC_PARSERS[RPCConstants.SERVER_QUEUE_POSITION] = ("server_queue_position", RPCParser.server_queue_position)
 RPC_PARSERS[309] = ("delete_3d_text_label", RPCParser.delete_3d_text_label)
 
 # Two IDs also carry parameterless events. Only a declared zero-length body
@@ -1132,7 +1140,9 @@ class RPC:
             payload_value = bs.read_bits(bitlen)
             payload_bytes = RPC._bits_to_bytes(payload_value, bitlen)
 
-            parsed_payload = RPC._parse_payload(rpc_id, payload_bytes)[0] if parse_payload else None
+            parsed_payload = None
+            if parse_payload and (rpc_id != RPCConstants.SERVER_QUEUE_POSITION or bitlen == 32):
+                parsed_payload = RPC._parse_payload(rpc_id, payload_bytes)[0]
 
             return {
                 "rpc_id": rpc_id,

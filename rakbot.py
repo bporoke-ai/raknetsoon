@@ -168,10 +168,12 @@ def worker(profile, mode, tutorial=False):
     proxy = os.environ.pop("_BBOT_WORKER_PROXY", None)
     status = profile.with_name("status.json")
     stopping = False
+    bot = None
     request = status.with_name("spawn_request.json")
     control_request = status.with_name("control_request.json")
     events = deque(maxlen=12)
     lock = Lock()
+    report_lock = Lock()
     spawn_options = None
     spawn_queued = False
     spawn_choice_sent = False
@@ -597,6 +599,11 @@ def worker(profile, mode, tutorial=False):
         with lock:
             note("Авторизация: " + str(state))
 
+    @emitter.on("onServerQueue", sync=True)
+    def on_server_queue(api, position):
+        # connect() can still be waiting for INIT_GAME on the worker thread.
+        report("idle" if position == 0 else "connecting")
+
     @emitter.on("onCinematic", sync=True)
     def on_cinematic(api, name):
         nonlocal tutorial_seen
@@ -658,6 +665,8 @@ def worker(profile, mode, tutorial=False):
     def stop(signum, frame):
         nonlocal stopping
         stopping = True
+        if bot is not None:
+            bot.session.cancel_connect()
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
@@ -830,18 +839,29 @@ def worker(profile, mode, tutorial=False):
     state_path = status.with_name("state.json")
 
     def report(state):
+        with report_lock:
+            write_report(state)
+
+    def write_report(state):
         nonlocal last_report, last_state, last_snapshot_at, last_progress, world_seen
         now = time.monotonic()
+        queue_position = (bot.session.server_queue_position
+                          if bot is not None and bot.session.connected and state in ("connecting", "idle") else None)
+        if queue_position:
+            state = "server_queue"
         with lock:
             if state in ("authenticated", "submitted") and server_position is not None and tutorial_task:
                 world_seen = True
             in_world = state in ("authenticated", "submitted") and world_seen
-        summary = (state, in_world)
+        summary = (state, in_world, queue_position)
         progress = (driver.stage, driver.manual, driver.paused, driver.complete) if tutorial else None
         changed = summary != last_state
         if changed:
             state_tmp = state_path.with_suffix(".tmp")
-            state_tmp.write_text(json.dumps({"state": state, "in_world": in_world}, separators=(",", ":")))
+            state_info = {"state": state, "in_world": in_world}
+            if queue_position is not None:
+                state_info["server_queue_position"] = queue_position
+            state_tmp.write_text(json.dumps(state_info, separators=(",", ":")))
             state_tmp.replace(state_path)
             last_state = summary
         elif progress == last_progress and now - last_snapshot_at < 3.0:
@@ -851,6 +871,7 @@ def worker(profile, mode, tutorial=False):
         tmp = status.with_suffix(".tmp")
         with lock:
             details = {"state": state, "in_world": in_world, "failure": last_failure, "spawn_options": spawn_options,
+                       "server_queue_position": queue_position,
                        "tutorial_task": tutorial_task if tutorial else None,
                        "tutorial_trace": list(tutorial_trace) if tutorial else [],
                        "tutorial_transport": transport_diagnostics.snapshot() if tutorial else None,
@@ -891,7 +912,6 @@ def worker(profile, mode, tutorial=False):
         tmp.replace(status)
         last_report = payload
 
-    bot = None
     try:
         report("connecting")
         try:
@@ -936,6 +956,9 @@ def worker(profile, mode, tutorial=False):
 
         bot.session.registration.handle = handle_auth
         if not bot.api.connect():
+            if stopping:
+                report("stopped")
+                return 0
             if not (bot.session.is_reconnecting() or bot.session.is_handshake_recovery_pending()):
                 report(network_failure or "connection_failed")
                 return 1

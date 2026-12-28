@@ -1,4 +1,5 @@
 from .parsers import parse_packet as samp_parse_packet
+from .interfaces import InterfaceID
 from core import logger
 
 
@@ -412,6 +413,7 @@ class SampPacketHandler:
             "hide_text_draw": self._emit_hide_text_draw_event,
             "client_message": self._emit_show_chat_event,
             "init_game": self._handle_init_game,
+            "server_queue_position": self._handle_server_queue_position,
         }
 
     @property
@@ -470,6 +472,9 @@ class SampPacketHandler:
 
         self.session.send_rpc_request_class(0)
 
+    def _handle_server_queue_position(self, result: dict) -> None:
+        self.session.update_server_queue(result["parsed_payload"]["position"])
+
     def _handle_open_connection_cookie(self, result: dict) -> None:
         if result.get("type") != "open_connection_cookie":
             return
@@ -509,6 +514,10 @@ class SampPacketHandler:
         ptype = result.get("type")
 
         if ptype == "interface_sync":
+            data = result["json"]
+            if (result["interface_id"] == InterfaceID.AUTH and isinstance(data, dict)
+                    and data.get("o") == 1 and data.get("r") in (0, 1)):
+                self.session.mark_auth_window_received()
             self.session.registration.handle(result)
             self.session.json_ui.handle(result)
             self.session._emit_callback(

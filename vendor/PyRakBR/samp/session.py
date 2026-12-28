@@ -111,6 +111,9 @@ class SampSession:
         self._handshake_packets = queue.Queue()
         self._handshake_recovery_pending = False
         self._handshake_state_lock = threading.Lock()
+        self._connect_cancelled = threading.Event()
+        self.server_queue_position: int | None = None
+        self._auth_window_received = False
 
         self._connection_request_sent = False
 
@@ -490,9 +493,24 @@ class SampSession:
             return bool(self._handshake_recovery_pending)
 
     def mark_init_game_received(self) -> None:
+        if self.server_queue_position is not None:
+            self.server_queue_position = 0
         self._init_game_received.set()
         with self._handshake_state_lock:
             self._handshake_recovery_pending = False
+
+    def update_server_queue(self, position: int) -> None:
+        if not self.connected or self._auth_window_received or position == self.server_queue_position:
+            return
+        self.server_queue_position = position
+        self._emit_callback("onServerQueue", position)
+
+    def mark_auth_window_received(self) -> None:
+        self._auth_window_received = True
+        self.server_queue_position = None
+
+    def cancel_connect(self) -> None:
+        self._connect_cancelled.set()
 
     def report_handshake_failure(self, stage: str, reason: str) -> None:
         stage = str(stage or "unknown")
@@ -565,6 +583,8 @@ class SampSession:
     def _reset_session_runtime_flags(self) -> None:
         self.registration.reset()
         self.json_ui.reset()
+        self.server_queue_position = None
+        self._auth_window_received = False
 
         self._background_recv_enabled = False
         self._init_game_received.clear()
@@ -1028,6 +1048,8 @@ class SampSession:
         return False
 
     def connect(self) -> bool:
+        if self._connect_cancelled.is_set():
+            return False
         self.connected = False
         self._background_recv_enabled = False
         self.sync.stop()
@@ -1047,7 +1069,7 @@ class SampSession:
 
         logger.info(f"Connecting to {self.server_ip}:{self.server_port}")
 
-        while self.connected:
+        while self.connected and not self._connect_cancelled.is_set():
             if self._init_game_received.is_set():
 
                 return True
@@ -1067,6 +1089,11 @@ class SampSession:
                 next_open_request_at = (
                     now + OPEN_CONNECTION_REQUEST_RETRY_INTERVAL
                 )
+
+            if self._handshake_stage == "init_game" and (self.server_queue_position or 0) > 0:
+                # The queue comes after CLIENT_JOIN and before INIT_GAME.
+                # The network loop still handles pings and checks server silence.
+                stage_deadline = now + INIT_GAME_HANDSHAKE_TIMEOUT
 
             if self._connection_request_sent and now >= stage_deadline:
                 return self._fail_handshake_stage(
