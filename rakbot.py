@@ -1627,6 +1627,8 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
 
     @emitter.on("onShowChat", sync=True)
     def on_chat(api, message):
+        if api.session.connected and not is_stopping() and server_queue.update_text(message):
+            report("connecting")
         _check_auth_password_rejection(api, message)
         settled_idle = bool(world_seen and not tutorial and not cbt2_auto.is_active())
         with lock:
@@ -1643,6 +1645,8 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
 
     @emitter.on("OnGameText", sync=True)
     def on_game_text(api, style, duration, text):
+        if api.session.connected and not is_stopping() and server_queue.update_text(text):
+            report("connecting")
         if world_seen and not tutorial:
             if money_transfer is not None:
                 money_transfer.on_text(text)
@@ -2126,7 +2130,7 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
     def on_connected(api):
         nonlocal network_failure, world_seen
         with lock:
-            server_queue.position = None
+            server_queue.admitted()
             network_failure = None
             world_seen = False
             note("INIT_GAME получен: сетевое соединение установлено")
@@ -2190,7 +2194,7 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
         nonlocal frozen, checkpoint, inventory, character, control_result, players_view
         nonlocal race_checkpoint, nearby_labels, nearby_pickups, pickup_scan, next_label_scan, world_seen
         with lock:
-            server_queue.position = None
+            server_queue.admitted()
             world_seen = False
             frozen = checkpoint = inventory = character = control_result = players_view = None
             race_checkpoint = None
@@ -2559,9 +2563,8 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
         nonlocal last_report_hash, last_state, last_cbt2_sig, last_snapshot_at, last_disk_write_at
         nonlocal world_seen, control_dirty, current_state_value
         now = time.monotonic()
-        queue_position = server_queue.position if state in ("idle", "connecting") else None
-        if queue_position:
-            state = "server_queue"
+        state = server_queue.state(state)
+        queue_position = server_queue.position if state == "server_queue" else None
         with lock:
             current_state_value = state
             cbt2_ready = cbt2_auto.is_ready_for_autotext()
@@ -2755,7 +2758,7 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
         if quest:
             quest.bind(bot.api)
         original_handle = bot.session.registration.handle
-        server_queue.install(bot.session)
+        server_queue.install(bot.session, lambda: report("connecting"))
 
         def handle_auth(packet):
             nonlocal auth_block, auth_opened
@@ -2765,7 +2768,8 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
                     if payload.get("o") == 1:
                         with lock:
                             auth_opened = True
-                            server_queue.open_auth()
+                            if payload.get("r") in (0, 1):
+                                server_queue.open_auth()
                     if mode == "existing" and (
                         (payload.get("o") == 1 and payload.get("r") == 0)
                         or (payload.get("t") == 3 and bot.session.registration.status()["pending"] == "login")

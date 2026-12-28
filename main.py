@@ -19,7 +19,7 @@ from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 import rakbot
-from server_queue import QueueAwareDeadline
+from server_queue import PRE_AUTH_WAIT_STATES, QueueAwareDeadline
 from slava.routes import progress_text
 from story_log import format_story_log
 import stations
@@ -160,8 +160,8 @@ def batch_summary(data):
     attempted = data.get("batch_attempted", len(entries))
     snapshots = {number: read_state_info(entry) for number, entry in entries.items() if entry["process"].poll() is None}
     states = [item.get("state", "connecting") for item in snapshots.values()]
-    connected = sum(state in ("server_queue", "idle", "registering", "logging_in", "authenticated", "submitted")
-                    for state in states)
+    connected_states = PRE_AUTH_WAIT_STATES | {"idle", "registering", "logging_in", "authenticated", "submitted"}
+    connected = sum(state in connected_states for state in states)
     queue_positions = [
         f"#{number} — {item['server_queue_position']}"
         for number, item in snapshots.items()
@@ -180,6 +180,7 @@ def batch_summary(data):
         f"Запущено процессов: {len(snapshots)}/{total}\n"
         f"Соединение установлено: {connected}\n"
         f"В игровой очереди: {states.count('server_queue')}\n"
+        f"Ждут ответа сервера: {states.count('waiting_init_game')}\n"
         f"{position_line}"
         f"🟢 В игре (получены игровые данные): {in_world}\n"
         f"Вход подтверждён протоколом: {states.count('authenticated')}\n"
@@ -788,9 +789,10 @@ async def spawn_tick(shared):
             if not isinstance(coords, (list, tuple)) or len(coords) != 3:
                 coords = None
             entered = state in ("authenticated", "submitted")
-            if alive and state == "server_queue":
+            if alive and state in PRE_AUTH_WAIT_STATES:
                 entry.pop("spawn_wait_since", None)
-                entry["spawn_note"] = f"Ищет спавн {target} — ждёт в очереди сервера"
+                waiting = "ждёт в очереди сервера" if state == "server_queue" else "ждёт ответа сервера"
+                entry["spawn_note"] = f"Ищет спавн {target} — {waiting}"
             elif not alive:
                 entry.pop("spawn_wait_since", None)
                 if state in ("nickname_taken", "registration_required"):
@@ -1606,7 +1608,7 @@ async def run_slava_test(shared, chat, ip, port, nick):
                             details.get("story_action_status"))
                 now = loop.time()
                 state = details.get("state")
-                if progress != previous_progress or state == "server_queue":
+                if progress != previous_progress or state in PRE_AUTH_WAIT_STATES:
                     previous_progress = progress
                     last_progress_at = now
                 if deadline.expired(now, state):
@@ -3223,6 +3225,7 @@ def format_status(number, entry):
     labels = {
         "connecting": "Устанавливается соединение",
         "server_queue": "Ожидается окно авторизации",
+        "waiting_init_game": "После CLIENT_JOIN пока нет данных входа",
         "idle": "Ожидается авторизация",
         "registering": "Регистрация персонажа",
         "logging_in": "Авторизация",
@@ -3254,6 +3257,8 @@ def format_status(number, entry):
         heading = "🟢 Авторизован — ожидаются игровые данные"
     elif state == "server_queue":
         heading = "🟡 Ожидание в очереди сервера"
+    elif state == "waiting_init_game":
+        heading = "🟡 Жду ответа сервера"
     elif state in ("idle", "registering", "logging_in", "submitted"):
         heading = "🟡 Соединение установлено — ожидание игровых данных"
     elif state in ("connecting",):
