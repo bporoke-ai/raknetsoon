@@ -24,6 +24,7 @@ import brversion
 import map_capture
 from autopumping import cbt2_setup, cbt2_transfer
 from chatmatch import parse_chat_line, is_repeatable, is_allowed_autotext
+from server_queue import QUEUE_POSITION_RPC, ServerQueue
 from slava.tutorial import Tutorial, normalize, tutorial_scheduler
 
 os.environ.setdefault("MALLOC_ARENA_MAX", "2")
@@ -1407,6 +1408,8 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
     events = deque(maxlen=12)
     engine_log = deque(maxlen=24)
     lock = threading.RLock()
+    report_lock = Lock()
+    server_queue = ServerQueue()
     spawn_options = None
     spawn_queued = False
     server_position = None
@@ -1872,6 +1875,10 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
 
     @emitter.on("onReceiveRPC", sync=True)
     def on_unknown_rpc(api, rpc_id, payload):
+        if rpc_id == QUEUE_POSITION_RPC:
+            if api.session.connected and not is_stopping() and server_queue.update(payload):
+                report("idle" if server_queue.position == 0 else "connecting")
+            return
         if rpc_id == 313 and isinstance(payload, (bytes, bytearray)) and b"lvlup" in bytes(payload).lower():
             with lock:
                 cbt2_auto.on_audio_stream("lvlUp.ogg")
@@ -2119,6 +2126,7 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
     def on_connected(api):
         nonlocal network_failure, world_seen
         with lock:
+            server_queue.position = None
             network_failure = None
             world_seen = False
             note("INIT_GAME получен: сетевое соединение установлено")
@@ -2182,6 +2190,7 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
         nonlocal frozen, checkpoint, inventory, character, control_result, players_view
         nonlocal race_checkpoint, nearby_labels, nearby_pickups, pickup_scan, next_label_scan, world_seen
         with lock:
+            server_queue.position = None
             world_seen = False
             frozen = checkpoint = inventory = character = control_result = players_view = None
             race_checkpoint = None
@@ -2493,6 +2502,7 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
             in_world = st in ("authenticated", "submitted") and world_seen
             return {
                 "state": st, "in_world": in_world, "cbt2_autotext_ready": cbt2_ready,
+                "server_queue_position": server_queue.position if st == "server_queue" else None,
                 "failure": last_failure, "spawn_options": spawn_options,
                 "client_version_endpoint": brversion.is_version_endpoint(account["ip"], account["port"]),
                 "client_version": version_used,
@@ -2542,9 +2552,16 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
         handle._register_status_builder(build_status_snapshot)
 
     def report(state, *, force_disk=False):
+        with report_lock:
+            write_report(state, force_disk=force_disk)
+
+    def write_report(state, *, force_disk=False):
         nonlocal last_report_hash, last_state, last_cbt2_sig, last_snapshot_at, last_disk_write_at
         nonlocal world_seen, control_dirty, current_state_value
         now = time.monotonic()
+        queue_position = server_queue.position if state in ("idle", "connecting") else None
+        if queue_position:
+            state = "server_queue"
         with lock:
             current_state_value = state
             cbt2_ready = cbt2_auto.is_ready_for_autotext()
@@ -2575,6 +2592,7 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
                 _malloc_trim()
         state_obj = {
             "state": state,
+            "server_queue_position": queue_position if state == "server_queue" else None,
             "in_world": in_world,
             "cbt2_autotext_ready": cbt2_ready,
             "cbt2_state": cbt2_auto.state,
@@ -2592,6 +2610,7 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
             handle.state_snapshot = state_obj
         summary = (
             state,
+            queue_position,
             in_world,
             cbt2_ready,
             cbt2_auto.state,
@@ -2736,6 +2755,7 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
         if quest:
             quest.bind(bot.api)
         original_handle = bot.session.registration.handle
+        server_queue.install(bot.session)
 
         def handle_auth(packet):
             nonlocal auth_block, auth_opened
@@ -2745,6 +2765,7 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
                     if payload.get("o") == 1:
                         with lock:
                             auth_opened = True
+                            server_queue.open_auth()
                     if mode == "existing" and (
                         (payload.get("o") == 1 and payload.get("r") == 0)
                         or (payload.get("t") == 3 and bot.session.registration.status()["pending"] == "login")
@@ -2759,6 +2780,9 @@ def worker(profile, mode, tutorial=False, tutorial_test=False, *,
 
         bot.session.registration.handle = handle_auth
         connected_ok = bot.api.connect()
+        if is_stopping():
+            report("stopped", force_disk=True)
+            return 0
         if network_failure == "client_update_required":
             report(network_failure, force_disk=True)
             return 1

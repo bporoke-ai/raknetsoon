@@ -19,6 +19,7 @@ from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 import rakbot
+from server_queue import QueueAwareDeadline
 from slava.routes import progress_text
 from story_log import format_story_log
 import stations
@@ -157,11 +158,17 @@ def batch_summary(data):
     entries = data.get("bots", {})
     total = data.get("batch_total", len(entries))
     attempted = data.get("batch_attempted", len(entries))
-    active = [entry for entry in entries.values() if entry["process"].poll() is None]
-    snapshots = [read_state_info(entry) for entry in active]
-    states = [item.get("state", "connecting") for item in snapshots]
-    connected = sum(state in ("idle", "registering", "logging_in", "authenticated", "submitted") for state in states)
-    in_world = sum(world_evidence(item) for item in snapshots)
+    snapshots = {number: read_state_info(entry) for number, entry in entries.items() if entry["process"].poll() is None}
+    states = [item.get("state", "connecting") for item in snapshots.values()]
+    connected = sum(state in ("server_queue", "idle", "registering", "logging_in", "authenticated", "submitted")
+                    for state in states)
+    queue_positions = [
+        f"#{number} — {item['server_queue_position']}"
+        for number, item in snapshots.items()
+        if item.get("state") == "server_queue" and type(item.get("server_queue_position")) is int
+    ]
+    position_line = "Позиции: " + ", ".join(queue_positions[:8]) + "\n" if queue_positions else ""
+    in_world = sum(world_evidence(item) for item in snapshots.values())
     pending_raw = data.get("batch_pending_count")
     in_queue = pending_raw if type(pending_raw) is int else max(0, total - attempted)
     dead_count = sum(
@@ -170,11 +177,13 @@ def batch_summary(data):
         if entry["process"].poll() is not None and not entry.get("queued_retry")
     )
     return (
-        f"Запущено процессов: {len(active)}/{total}\n"
+        f"Запущено процессов: {len(snapshots)}/{total}\n"
         f"Соединение установлено: {connected}\n"
+        f"В игровой очереди: {states.count('server_queue')}\n"
+        f"{position_line}"
         f"🟢 В игре (получены игровые данные): {in_world}\n"
         f"Вход подтверждён протоколом: {states.count('authenticated')}\n"
-        f"Регистрация отправлена, ждём игровые данные: {sum(item.get('state') == 'submitted' and not world_evidence(item) for item in snapshots)}\n"
+        f"Регистрация отправлена, ждём игровые данные: {sum(item.get('state') == 'submitted' and not world_evidence(item) for item in snapshots.values())}\n"
         f"Ожидают соединения: {states.count('connecting')}\n"
         f"В очереди: {in_queue}\n"
         f"Не работают: {dead_count}"
@@ -779,7 +788,10 @@ async def spawn_tick(shared):
             if not isinstance(coords, (list, tuple)) or len(coords) != 3:
                 coords = None
             entered = state in ("authenticated", "submitted")
-            if not alive:
+            if alive and state == "server_queue":
+                entry.pop("spawn_wait_since", None)
+                entry["spawn_note"] = f"Ищет спавн {target} — ждёт в очереди сервера"
+            elif not alive:
                 entry.pop("spawn_wait_since", None)
                 if state in ("nickname_taken", "registration_required"):
                     busy_since = entry.get("nick_busy_since")
@@ -1570,7 +1582,7 @@ async def run_slava_test(shared, chat, ip, port, nick):
                      "mode": "auto", "tutorial_enabled": True}
             shared["bots"][1] = entry
             loop = asyncio.get_running_loop()
-            deadline = loop.time() + 1200
+            deadline = QueueAwareDeadline(loop.time(), 1200)
             last_progress_at = loop.time()
             previous_progress = None
             while True:
@@ -1593,10 +1605,11 @@ async def run_slava_test(shared, chat, ip, port, nick):
                             details.get("route_progress"),
                             details.get("story_action_status"))
                 now = loop.time()
-                if progress != previous_progress:
+                state = details.get("state")
+                if progress != previous_progress or state == "server_queue":
                     previous_progress = progress
                     last_progress_at = now
-                if now >= deadline:
+                if deadline.expired(now, state):
                     break
                 idle_limit = 75 if details.get("tutorial_task") else 120
                 if now - last_progress_at >= idle_limit:
@@ -1908,7 +1921,7 @@ async def run_cbt2_upgrade_test(shared, chat, ip: str, port: int, nick: str, pas
             }
             shared["bots"][1] = entry
             loop = asyncio.get_running_loop()
-            deadline = loop.time() + (900.0 if money_transfer else 300.0)
+            deadline = QueueAwareDeadline(loop.time(), 900.0 if money_transfer else 300.0)
             while not shared.get("stop_launch"):
                 details = read_status(entry)
                 capture(details)
@@ -1946,7 +1959,7 @@ async def run_cbt2_upgrade_test(shared, chat, ip: str, port: int, nick: str, pas
                     )
                     result = f"dropped:{auth_state}"
                     break
-                if loop.time() >= deadline:
+                if deadline.expired(loop.time(), auth_state):
                     fall_stage = (transfer_info.get("state") if money_transfer else None) or cbt2_info.get("stage_label") or cbt_state or auth_state
                     limit_sec = 900 if money_transfer else 300
                     fall_reason = f"превышен лимит времени теста ({limit_sec} сек.)"
@@ -2412,8 +2425,8 @@ async def run_dodge_farmer(shared, runner: dict) -> None:
 
                 loop = asyncio.get_running_loop()
                 started_mono = loop.time()
-                auth_deadline = started_mono + 45.0
-                full_deadline = started_mono + 150.0
+                auth_deadline = QueueAwareDeadline(started_mono, 45.0)
+                full_deadline = QueueAwareDeadline(started_mono, 150.0)
 
                 while not runner["stop"] and process.poll() is None:
                     st_info = read_state_info(entry)
@@ -2436,10 +2449,10 @@ async def run_dodge_farmer(shared, runner: dict) -> None:
                             transient_drop = True
                         break
                     now_loop = loop.time()
-                    if not account_registered and now_loop >= auth_deadline:
+                    if not account_registered and auth_deadline.expired(now_loop, state):
                         transient_drop = True
                         break
-                    if now_loop >= full_deadline:
+                    if full_deadline.expired(now_loop, state):
                         break
                     await publish_status(force=False)
                     await asyncio.sleep(0.2)
@@ -2733,7 +2746,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False):
                     }
                     entries[my_num] = entry
                     loop = asyncio.get_running_loop()
-                    deadline = loop.time() + 65.0
+                    deadline = QueueAwareDeadline(loop.time(), 65.0)
                     auth_since = None
                     terminal_state = None
                     while not shared["stop_launch"] and process.poll() is None:
@@ -2768,7 +2781,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False):
                             terminal_state = state
                             await stop_process(entry)
                             break
-                        if loop.time() >= deadline:
+                        if deadline.expired(loop.time(), state):
                             entry["launch_timeout"] = True
                             await stop_process(entry)
                             break
@@ -3016,7 +3029,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False):
                              "mode": launch_mode, "password": password, "tutorial_enabled": tutorial,
                              "launch_pending": True}
                     entries[number] = entry
-                    deadline = asyncio.get_running_loop().time() + 60
+                    deadline = QueueAwareDeadline(asyncio.get_running_loop().time(), 60)
                     terminal_state = None
                     while not shared["stop_launch"] and process.poll() is None:
                         await publish(f"Подключение бота #{number} — {nick}")
@@ -3029,7 +3042,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False):
                             terminal_state = state
                             await stop_process(entry)
                             break
-                        if asyncio.get_running_loop().time() >= deadline:
+                        if deadline.expired(asyncio.get_running_loop().time(), state):
                             entry["launch_timeout"] = True
                             await stop_process(entry)
                             break
@@ -3209,6 +3222,7 @@ def format_status(number, entry):
     in_world = alive and world_evidence(details)
     labels = {
         "connecting": "Устанавливается соединение",
+        "server_queue": "Ожидается окно авторизации",
         "idle": "Ожидается авторизация",
         "registering": "Регистрация персонажа",
         "logging_in": "Авторизация",
@@ -3238,6 +3252,8 @@ def format_status(number, entry):
         heading = "🟢 В игре — получены координаты и игровые задания"
     elif state == "authenticated":
         heading = "🟢 Авторизован — ожидаются игровые данные"
+    elif state == "server_queue":
+        heading = "🟡 Ожидание в очереди сервера"
     elif state in ("idle", "registering", "logging_in", "submitted"):
         heading = "🟡 Соединение установлено — ожидание игровых данных"
     elif state in ("connecting",):
@@ -3250,6 +3266,9 @@ def format_status(number, entry):
              "Авторизация: " + labels.get(state, "Неизвестное состояние")]
     if state == "submitted" and in_world:
         lines[-1] += " (игровые данные уже получены)"
+    position = details.get("server_queue_position")
+    if state == "server_queue" and type(position) is int and position > 0:
+        lines.append(f"Позиция в очереди сервера: {position}")
     if entry.get("spawn_note"):
         lines.append("🚉 " + entry["spawn_note"])
     if details.get("spawn_queued") and not in_world:
